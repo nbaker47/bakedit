@@ -331,26 +331,20 @@ fn parse_node_token(raw: &str) -> Option<(String, Option<String>, Option<NodeSha
 /// Find the next edge operator in `s` outside brackets/quotes.
 /// Returns `(start_byte, end_byte, optional_label, dashed)`.
 fn find_edge_op(s: &str) -> Option<(usize, usize, Option<String>, bool)> {
-    let bytes = s.as_bytes();
     let mut depth = 0i32;
     let mut in_quote = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
+    for (i, ch) in s.char_indices() {
+        if ch == '"' {
             in_quote = !in_quote;
-            i += 1;
             continue;
         }
         if !in_quote {
-            if matches!(b, b'[' | b'(' | b'{') {
+            if matches!(ch, '[' | '(' | '{') {
                 depth += 1;
-                i += 1;
                 continue;
             }
-            if matches!(b, b']' | b')' | b'}') {
+            if matches!(ch, ']' | ')' | '}') {
                 depth = (depth - 1).max(0);
-                i += 1;
                 continue;
             }
             if depth == 0 {
@@ -380,7 +374,6 @@ fn find_edge_op(s: &str) -> Option<(usize, usize, Option<String>, bool)> {
                 }
             }
         }
-        i += 1;
     }
     None
 }
@@ -1024,5 +1017,21 @@ mod tests {
         let src: Vec<String> = ["pie title Pets", "  \"Dogs\" : 386"].into_iter().map(String::from).collect();
         let theme = Theme::builtin();
         assert!(render(&src, 80, theme.editor_bg, &theme).is_none());
+    }
+
+    #[test]
+    fn handles_multibyte_utf8_in_flowchart_without_panicking() {
+        let src: Vec<String> = [
+            "graph TD",
+            "    A[Start — Init] --> B[Next]",
+            "    Note—Label --> C[End]",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let theme = Theme::builtin();
+        let diag = render(&src, 80, theme.editor_bg, &theme).expect("should render UTF-8 flowchart");
+        let text = plain_lines(&diag).join("\n");
+        assert!(text.contains("Start — Init"), "missing UTF-8 label:\n{text}");
     }
 }
