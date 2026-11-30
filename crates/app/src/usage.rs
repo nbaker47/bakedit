@@ -117,22 +117,32 @@ pub fn parse_usagebar(text: &str) -> Option<Vec<Vendor>> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| name.chars().take(3).collect::<String>().to_lowercase());
+        let is_agy = short.eq_ignore_ascii_case("agy");
         let mut meters = Vec::new();
+        let mut claude_pool = Vec::new();
         for metric in entry.get("metrics").and_then(Value::as_array).into_iter().flatten() {
             let Some(percent) = metric.get("percent").and_then(Value::as_f64) else { continue };
             let secs = metric.get("window_secs").and_then(Value::as_u64);
             let label = metric.get("label").and_then(Value::as_str).unwrap_or("");
-            meters.push((
+            let meter = (
                 secs,
                 Meter {
                     window: window_name(secs, label),
                     percent: percent.clamp(0.0, 100.0) as f32,
                     reset_at: metric.get("reset_at").and_then(Value::as_str).and_then(parse_rfc3339),
                 },
-            ));
+            );
+            if is_agy && is_claude_pool(label) {
+                claude_pool.push(meter);
+            } else {
+                meters.push(meter);
+            }
         }
         let error = entry.get("error").and_then(Value::as_str).map(str::to_string);
         vendors.push(Vendor { short, name, meters: fullest_per_window(meters), error });
+        if !claude_pool.is_empty() {
+            vendors.push(antigravity_claude(claude_pool));
+        }
     }
     Some(vendors)
 }
@@ -157,20 +167,45 @@ pub fn parse_claude_cache(text: &str) -> Option<Vendor> {
     Some(Vendor { short: "cld".into(), name: "Claude".into(), meters: fullest_per_window(meters), error: None })
 }
 
-/// Antigravity's quota from `antigravity-usage --json`.
-pub fn parse_antigravity(text: &str, now: i64) -> Option<Vendor> {
+/// Short name of Antigravity's Claude pool, shown beside `agy` (which is then its Gemini pool).
+pub const AGY_CLAUDE: &str = "agy·cl";
+
+/// Whether an Antigravity quota label (a model id or ai-usagebar's metric label, such as
+/// "Claude & GPT OSS") belongs to the pool Claude models draw from.
+fn is_claude_pool(label: &str) -> bool {
+    label.to_ascii_lowercase().contains("claude")
+}
+
+fn antigravity_claude(meters: Vec<(Option<u64>, Meter)>) -> Vendor {
+    Vendor { short: AGY_CLAUDE.into(), name: "Antigravity Claude".into(), meters: fullest_per_window(meters), error: None }
+}
+
+/// Antigravity's quota from `antigravity-usage --json`: its Gemini pool as `agy`, and, when
+/// it reports one, the pool Claude models draw from as [`AGY_CLAUDE`].
+pub fn parse_antigravity(text: &str, now: i64) -> Option<Vec<Vendor>> {
     let document: Value = serde_json::from_str(text).ok()?;
     let models = document.get("models")?.as_array()?;
     let mut meters = Vec::new();
+    let mut claude_pool = Vec::new();
     for model in models {
         let Some(remaining) = model.get("remainingPercentage").and_then(Value::as_f64) else { continue };
         let reset_at = model.get("timeUntilResetMs").and_then(Value::as_i64).map(|ms| now + ms / 1000);
-        meters.push((
+        let meter = (
             Some(18_000u64),
             Meter { window: "5h".into(), percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0) as f32, reset_at },
-        ));
+        );
+        let id = ["modelId", "label", "displayName"].iter().filter_map(|key| model.get(*key).and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
+        if is_claude_pool(&id) {
+            claude_pool.push(meter);
+        } else {
+            meters.push(meter);
+        }
     }
-    Some(Vendor { short: "agy".into(), name: "Antigravity".into(), meters: fullest_per_window(meters), error: None })
+    let mut vendors = vec![Vendor { short: "agy".into(), name: "Antigravity".into(), meters: fullest_per_window(meters), error: None }];
+    if !claude_pool.is_empty() {
+        vendors.push(antigravity_claude(claude_pool));
+    }
+    Some(vendors)
 }
 
 /// The subscriptions the strip always shows, in order: (short name, name).
@@ -196,6 +231,12 @@ pub fn with_every_vendor(found: Vec<Vendor>) -> Vec<Vendor> {
                 out.push(vendor);
             }
             None => out.push(Vendor { short: short.into(), name: name.into(), meters: Vec::new(), error: Some("no numbers".into()) }),
+        }
+        if short == "agy" {
+            // Antigravity's Claude pool goes right after it, and only when it has numbers.
+            if let Some(index) = rest.iter().position(|vendor| vendor.short == AGY_CLAUDE && !vendor.meters.is_empty()) {
+                out.push(rest.remove(index));
+            }
         }
     }
     out.extend(rest.into_iter().filter(|vendor| !vendor.meters.is_empty()));
@@ -318,9 +359,9 @@ pub fn fetch() -> Vec<Vendor> {
     }
     if !has(&vendors, "agy", "Antigravity") {
         let agy = find_tool("antigravity-usage", &[]);
-        if let Some(vendor) = agy.and_then(|tool| run(&tool, &["--json"])).and_then(|out| parse_antigravity(&out, now_unix())) {
-            vendors.retain(|v| !is_vendor(v, "agy", "Antigravity"));
-            vendors.push(vendor);
+        if let Some(found) = agy.and_then(|tool| run(&tool, &["--json"])).and_then(|out| parse_antigravity(&out, now_unix())) {
+            vendors.retain(|v| !is_vendor(v, "agy", "Antigravity") && v.short != AGY_CLAUDE);
+            vendors.extend(found);
         }
     }
     if !has(&vendors, "cdx", "Codex") {
@@ -621,7 +662,7 @@ mod tests {
     #[test]
     fn reads_the_usagebar_document() {
         let vendors = parse_usagebar(USAGEBAR).unwrap();
-        assert_eq!(vendors.len(), 3);
+        assert_eq!(vendors.len(), 4, "Antigravity's Claude pool is a vendor of its own");
         let claude = &vendors[0];
         assert_eq!(claude.short, "cld");
         // One meter per window, the fullest, shortest window first.
@@ -629,9 +670,10 @@ mod tests {
         assert_eq!((claude.meters[0].window.as_str(), claude.meters[0].percent), ("5h", 41.0));
         assert_eq!((claude.meters[1].window.as_str(), claude.meters[1].percent), ("7d", 26.0));
         assert_eq!(claude.meters[1].reset_at, parse_rfc3339("2026-11-29T08:00:00Z"));
-        assert_eq!(vendors[1].meters[0].percent, 93.0);
-        assert!(vendors[2].meters.is_empty());
-        assert_eq!(vendors[2].error.as_deref(), Some("credentials error"));
+        assert_eq!(vendors[1].meters[0].percent, 1.0, "agy is the Gemini pool");
+        assert_eq!((vendors[2].short.as_str(), vendors[2].meters[0].percent), (AGY_CLAUDE, 93.0));
+        assert!(vendors[3].meters.is_empty());
+        assert_eq!(vendors[3].error.as_deref(), Some("credentials error"));
         assert_eq!(parse_usagebar("not json"), None);
         assert_eq!(parse_usagebar("{}"), None);
     }
@@ -646,8 +688,16 @@ mod tests {
         assert_eq!((claude.meters[0].window.as_str(), claude.meters[0].percent), ("7d", 17.0));
         assert_eq!(claude.meters[0].reset_at, Some(1_795_939_200));
         let agy = parse_antigravity(r#"{"models":[{"modelId":"gemini","remainingPercentage":0.75,"timeUntilResetMs":60000}]}"#, NOW).unwrap();
-        assert_eq!(agy.meters[0].percent, 25.0);
-        assert_eq!(agy.meters[0].reset_at, Some(NOW + 60));
+        assert_eq!(agy.len(), 1, "no Claude pool reported, none shown");
+        assert_eq!(agy[0].meters[0].percent, 25.0);
+        assert_eq!(agy[0].meters[0].reset_at, Some(NOW + 60));
+        let split = parse_antigravity(
+            r#"{"models":[{"modelId":"gemini","remainingPercentage":0.9,"timeUntilResetMs":60000},{"modelId":"claude-sonnet","remainingPercentage":0.4,"timeUntilResetMs":120000}]}"#,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!((split[0].short.as_str(), split[0].meters[0].percent), ("agy", 10.0), "Gemini is agy");
+        assert_eq!((split[1].short.as_str(), split[1].meters[0].percent), (AGY_CLAUDE, 60.0), "Claude's pool is its own");
         assert!(parse_claude_cache("{}").is_none());
     }
 
@@ -657,13 +707,14 @@ mod tests {
         let meter = Meter { window: "5h".into(), percent: 3.0, reset_at: None };
         let extra = Vendor { short: "zzz".into(), name: "Other".into(), meters: vec![meter], error: None };
         let unused = Vendor { short: "opr".into(), name: "Not set up".into(), meters: Vec::new(), error: Some("no key".into()) };
-        let mut reordered = vec![extra.clone(), found[2].clone(), unused, found[0].clone()];
+        let mut reordered = vec![extra.clone(), found[3].clone(), unused, found[0].clone()];
+        reordered.push(found[2].clone());
         reordered.push(found[1].clone());
         let vendors = with_every_vendor(reordered);
         let shorts: Vec<&str> = vendors.iter().map(|v| v.short.as_str()).collect();
-        assert_eq!(shorts, ["cld", "agy", "cur", "cdx", "zzz"], "others only with numbers");
+        assert_eq!(shorts, ["cld", "agy", AGY_CLAUDE, "cur", "cdx", "zzz"], "others only with numbers");
         assert_eq!(vendors[0].meters.len(), 2, "Claude keeps its numbers");
-        assert!(vendors[3].meters.is_empty(), "Codex, not reported, is there without numbers");
+        assert!(vendors[4].meters.is_empty(), "Codex, not reported, is there without numbers");
         let (text, _) = draw(&with_every_vendor(Vec::new()), 60);
         assert_eq!(text, " cld – · agy – · cur – · cdx –", "nothing known yet still names all four");
     }
@@ -732,7 +783,7 @@ mod tests {
     fn draws_meters_with_levels() {
         let vendors = parse_usagebar(USAGEBAR).unwrap();
         let (text, buf) = draw(&vendors, 140);
-        assert_eq!(text, " cld 5h ▰▰▱▱▱▱ 41% 2h20m 7d ▰▰▱▱▱▱ 26% 6d5h · agy 5h ▰▰▰▰▰▰ 93% 4h38m · cur –");
+        assert_eq!(text, " cld 5h ▰▰▱▱▱▱ 41% 2h20m 7d ▰▰▱▱▱▱ 26% 6d5h · agy 5h ▰▱▱▱▱▱ 1% 4h27m · agy·cl 5h ▰▰▰▰▰▰ 93% 4h38m · cur –");
         let theme = Theme::builtin();
         let percent_col = text.chars().position(|c| c == '9').unwrap() as u16;
         assert_eq!(buf[(percent_col, 0)].fg, ui::color(theme.error), "93% is drawn in the error colour");
@@ -743,10 +794,10 @@ mod tests {
     #[test]
     fn detail_gives_way_before_vendors_do() {
         let vendors = parse_usagebar(USAGEBAR).unwrap();
-        let (text, _) = draw(&vendors, 70);
-        assert_eq!(text, " cld 5h ▰▰▱▱▱▱ 41% 7d ▰▰▱▱▱▱ 26% · agy 5h ▰▰▰▰▰▰ 93% · cur –");
-        let (text, _) = draw(&vendors, 44);
-        assert_eq!(text, " cld 5h 41% 7d 26% · agy 5h 93% · cur –");
+        let (text, _) = draw(&vendors, 100);
+        assert_eq!(text, " cld 5h ▰▰▱▱▱▱ 41% 7d ▰▰▱▱▱▱ 26% · agy 5h ▰▱▱▱▱▱ 1% · agy·cl 5h ▰▰▰▰▰▰ 93% · cur –");
+        let (text, _) = draw(&vendors, 56);
+        assert_eq!(text, " cld 5h 41% 7d 26% · agy 5h 1% · agy·cl 5h 93% · cur –");
         let (text, _) = draw(&vendors, 24);
         assert_eq!(text, " cld 5h 41% 7d 26%", "what does not fit is left off, never cut in half");
         for width in [0, 3, 8, 12] {
