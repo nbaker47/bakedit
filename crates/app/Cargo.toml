@@ -32,6 +32,7 @@ dirs.workspace = true
 gltf.workspace = true
 hayro.workspace = true
 image.workspace = true
+kokoro-en.workspace = true
 libc.workspace = true
 log.workspace = true
 nucleo-matcher.workspace = true
@@ -41,6 +42,7 @@ serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true
 tobj.workspace = true
+tokio.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
