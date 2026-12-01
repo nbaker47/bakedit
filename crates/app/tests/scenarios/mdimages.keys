@@ -1,0 +1,28 @@
+# Markdown images and PDFs, in a terminal without graphics (ptyshot): pictures are half-block
+# cells, the base64 of an embedded image is never shown, and a PDF turns pages.
+expect No file open
+key cmd-p
+text doc.md
+expect doc.md
+key enter
+expect Pictures
+expect-not base64
+expect ▀
+expect [image] remote
+expect remote images are not downloaded
+expect ![fenced](nothing.png)
+snap markdown
+key cmd-p
+text two.pdf
+expect two.pdf
+key enter
+expect page 1/2
+expect PDF page 1/2
+snap pdf-page-1
+key n
+expect page 2/2
+snap pdf-page-2
+key p
+expect page 1/2
+key cmd-q
+expect-exit

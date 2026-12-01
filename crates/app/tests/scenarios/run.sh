@@ -28,7 +28,7 @@ out="$(cd "$out" && pwd)"
 bin="${2:-${CARGO_TARGET_DIR:-$repo/target}/debug/bakedit}"
 [ -x "$bin" ] || { echo "no bakedit binary at $bin (cargo build -p bakedit)" >&2; exit 1; }
 shift $(( $# >= 2 ? 2 : $# ))
-all=(kitty restore panels editing modes search git tree links navlayer herdr bigfile narrow legacy reload ipc quit dump probe zoom herdr-session herdr-readme)
+all=(kitty restore panels editing modes search git tree links navlayer herdr bigfile narrow legacy reload ipc quit dump probe zoom mdimages herdr-session herdr-readme)
 wanted=("$@")
 [ ${#wanted[@]} -eq 0 ] && wanted=("${all[@]}")
 
@@ -134,6 +134,10 @@ for scenario in "${all[@]}"; do
         navlayer) make_project; run navlayer 200x52 -- --terminal shell --new --no-restore "$project" ;;
         herdr) make_project; run herdr 200x52 -- --terminal /bin/sh --new --no-restore "$project" ;;
         bigfile) make_project; run bigfile 200x52 --timeout 4 -- --terminal shell --new --no-restore "$project" ;;
+        mdimages)
+            make_project
+            python3 "$here/make-mdimages-fixtures.py" "$project"
+            run mdimages 160x44 -- --terminal shell --new --no-restore "$project" ;;
         narrow) make_project; run narrow 100x30 -- --terminal shell --new --no-restore "$project" ;;
         # A fresh start without the kitty keyboard protocol.
         legacy) make_project; run legacy 160x44 --legacy -- --terminal shell --new --no-restore "$project" ;;

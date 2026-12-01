@@ -33,6 +33,7 @@ mod actions;
 mod blame;
 mod files;
 mod find;
+mod images;
 mod layout;
 mod marks;
 mod mouse;
@@ -56,6 +57,8 @@ use crate::view::{Context, Cursor, Cx, FsChange, Item, ItemStatus, PickerKind, R
 
 use self::blame::GitBlame;
 use self::files::FileState;
+use self::images::MdImages;
+pub use self::images::MdKittyImage;
 use self::find::FindBar;
 use self::layout::{Geometry, Reveal, Scroll};
 use self::marks::GitMarks;
@@ -94,6 +97,8 @@ pub struct EditorItem {
     /// First display column shown (no soft wrap only).
     left: usize,
     geo: Geometry,
+    /// Markdown images shown in nav mode (see `images.rs`).
+    images: MdImages,
     reveal: Reveal,
     wrap_override: Option<bool>,
     numbers_override: Option<bool>,
@@ -199,6 +204,7 @@ impl EditorItem {
             scroll: Scroll::default(),
             left: 0,
             geo: Geometry::default(),
+            images: MdImages::new(),
             reveal: Reveal::No,
             wrap_override: None,
             numbers_override: None,
@@ -219,6 +225,18 @@ impl EditorItem {
         item.sync_engine(cx.settings);
         item.request_highlights(cx.project);
         item
+    }
+
+    /// The Markdown images the terminal should draw over the last frame's blank rows (Kitty
+    /// graphics). Empty when the terminal has no graphics, in edit mode, or with no images
+    /// on screen; those draw as half-block cells in the frame itself.
+    pub fn kitty_images(&self) -> Vec<MdKittyImage> {
+        self.images.kitty_images()
+    }
+
+    /// True when the text is Markdown shown rendered: nav mode, not edit mode.
+    fn renders_markdown(&self) -> bool {
+        self.language.id == "markdown" && self.modal && !self.insert
     }
 
     fn cursor(&self) -> usize {
@@ -320,6 +338,7 @@ impl View for EditorItem {
     fn tick(&mut self, cx: &mut Cx<'_>) -> bool {
         let mut dirty = self.on_tick(cx);
         dirty |= self.refresh_git_blame(cx.project);
+        dirty |= self.images.poll();
         dirty
     }
 

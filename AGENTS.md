@@ -67,6 +67,16 @@ A library (`src/lib.rs`) plus a thin binary, so tests and examples can drive it.
   `panels/project.rs`, `items/diff.rs`, `items/search.rs`; `factory.rs` makes the items and
   fills the file finder, branch and recent-project pickers. Each module's header states the
   constructor and methods the app calls; keep those signatures.
+- **Pictures and PDFs.** `items/image.rs` is the image tab (Kitty graphics, half-block
+  fallback) and also shows PDFs one page at a time (`n`/`p`, page-up/down, home/end); `pdf.rs`
+  rasterizes a page with `hayro` (pure Rust, off the UI thread). Nav-mode Markdown draws a
+  line that is only `![alt](src)` (or one `<img src>` tag) as the picture: `mdimage.rs` parses
+  it and reads/sizes the pixels (`data:` URIs, relative or absolute paths, a PDF's first
+  page; `http(s)` shows the alt text), `editor/images.rs` holds the state and the rows it
+  takes (the engine is told not to wrap those lines through `EditSettings::unwrapped_lines`),
+  and `App::markdown_image_sequences` sends the Kitty store/place/delete commands (a tall
+  picture scrolled partly off is cropped, not re-sent). Without graphics the frame draws
+  half-block cells instead.
 - **Driving the real binary:** `crates/app/tests/scenarios/run.sh <out-dir> [bakedit]
   [scenario ...]` builds a throwaway git project (with a Cargo.toml for format on save and a
   50,000-line file) and runs `<scenario>.keys` scripts through `scripts/ptyshot.py`, a pty

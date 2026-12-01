@@ -2031,6 +2031,16 @@ impl Shell {
         None
     }
 
+    /// The Markdown images the terminal should draw over the front tab's blank image rows
+    /// (Kitty graphics), when that tab is an editor and nothing covers the centre.
+    pub fn kitty_markdown_images(&mut self) -> Vec<crate::editor::MdKittyImage> {
+        if self.layout.center.is_none() || self.modal.is_some() || !self.which_key.is_empty() {
+            return Vec::new();
+        }
+        let Some(item) = self.pane.active_mut() else { return Vec::new() };
+        item.as_any_mut().downcast_mut::<crate::editor::EditorItem>().map(|editor| editor.kitty_images()).unwrap_or_default()
+    }
+
     /// Hand a mouse event to the view at `target`, drawn in `area`.
     fn mouse_to(&mut self, target: Focus, area: Rect, event: &MouseEvent) -> bool {
         let mut cx = cx!(self);

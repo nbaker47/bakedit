@@ -52,6 +52,10 @@ pub struct EditSettings {
     /// The width, in cells, at which lines soft-wrap. `None` (or `Some(0)`) means no
     /// wrapping. Vertical motion then moves by wrapped rows, as the view draws them.
     pub wrap_width: Option<usize>,
+    /// Sorted line numbers that never soft-wrap even when `wrap_width` is set: the UI draws
+    /// them as one block (a rendered image) and vertical motion must cross them in a single
+    /// step instead of walking thousands of wrapped rows of their raw text.
+    pub unwrapped_lines: Vec<usize>,
     /// Characters that count as part of a word in addition to letters, digits and `_`.
     pub word_chars: String,
     /// How many rows a page motion moves when its `rows` is 0.
@@ -77,6 +81,7 @@ impl Default for EditSettings {
             surround_pairs: pairs,
             indent_after: "{[(:".to_string(),
             wrap_width: None,
+            unwrapped_lines: Vec::new(),
             word_chars: String::new(),
             page_rows: 20,
         }
@@ -280,9 +285,10 @@ impl Editor {
     /// Line `line` with its soft-wrap rows.
     pub(crate) fn layout(&self, line: usize) -> LineLayout<'_> {
         let text = self.buffer.line_text(line);
+        let unwrapped = self.settings.unwrapped_lines.binary_search(&line).is_ok();
         let rows = match self.wrap_width() {
-            Some(width) => display::wrap_line(&text, width, self.tab_size()),
-            None => std::iter::once(0..self.buffer.line_len(line)).collect(),
+            Some(width) if !unwrapped => display::wrap_line(&text, width, self.tab_size()),
+            _ => std::iter::once(0..self.buffer.line_len(line)).collect(),
         };
         LineLayout { text, rows }
     }

@@ -10,6 +10,7 @@ use bakedit_syntax::{CaptureId, StyleCache, SyntaxResult};
 use bakedit_text::Editor;
 use ratatui::layout::Rect;
 
+use super::images::{self, BlockShown, Placement};
 use super::layout::{Geometry, Scroll, ShownRow};
 use super::shift::ShiftLog;
 use super::EditorItem;
@@ -271,6 +272,20 @@ impl EditorItem {
         if wrap.is_some() {
             self.left = 0;
         }
+        // Markdown images (nav mode): find the image lines, tell them how much room there is,
+        // and keep the engine from wrapping their (possibly megabyte-long) source text, so
+        // that an image is one row of motion and `rows_in` says how tall it is on screen.
+        let cell = crate::items::image::terminal_cell_pixels();
+        let base_dir = self.file_path().and_then(|path| path.parent()).map(|path| path.to_path_buf());
+        let renders_markdown = self.renders_markdown();
+        self.images.begin_frame();
+        self.images.refresh(renders_markdown, self.editor.buffer(), base_dir.as_deref());
+        self.images.set_layout(text_width, body.height, cell, crate::items::image::kitty_graphics_supported(), theme.editor_bg);
+        self.images.poll();
+        let image_lines = self.images.lines();
+        if self.editor.settings().unwrapped_lines != image_lines {
+            self.editor.settings_mut().unwrapped_lines = image_lines;
+        }
         self.apply_reveal(rows, settings.vertical_scroll_margin as usize);
 
         // Horizontal scroll: keep the cursor's column in view.
@@ -382,7 +397,21 @@ impl EditorItem {
             let line_start = buffer.line_to_char(line);
             let line_len = buffer.line_len(line);
             let line_end = line_start + line_len;
-            let ranges: Vec<Range<usize>> = if wrap.is_some() { self.editor.line_rows(line) } else { std::iter::once(0..line_len).collect() };
+            let image_block = if render_md { self.images.block(line) } else { None };
+            if image_block.is_some() {
+                self.images.ensure(line, cx.project);
+            }
+            let mut image_first_y: Option<u16> = None;
+            let mut image_first_row = 0usize;
+            let mut image_rows_shown = 0u16;
+            let ranges: Vec<Range<usize>> = if let Some(block) = &image_block {
+                // One empty row per screen row the picture takes; the picture is drawn over them.
+                vec![0..0; block.rows as usize]
+            } else if wrap.is_some() {
+                self.editor.line_rows(line)
+            } else {
+                std::iter::once(0..line_len).collect()
+            };
 
             let spans: Vec<(Range<usize>, Style)> = match &syntax {
                 Some(result) => {
@@ -470,7 +499,15 @@ impl EditorItem {
                 } else {
                     None
                 };
-                if let Some((open_l, close_l, diag)) = mermaid_hit {
+                if let Some(block) = &image_block {
+                    canvas.fill(Rect::new(self.geo.text.x, y, text_width, 1), row_bg);
+                    images::draw_row(canvas, self.geo.text.x, y, text_width, block, row_index, row_bg, theme);
+                    if image_first_y.is_none() {
+                        image_first_y = Some(y);
+                        image_first_row = row_index;
+                    }
+                    image_rows_shown += 1;
+                } else if let Some((open_l, close_l, diag)) = mermaid_hit {
                     canvas.fill(Rect::new(self.geo.text.x, y, text_width, 1), row_bg);
                     let idx = line - (open_l + 1);
                     if let Some(drow) = diag.lines.get(idx) {
@@ -559,6 +596,23 @@ impl EditorItem {
                 shown.push(ShownRow { line, row: row_index });
                 y += 1;
             }
+            if let (Some(block), Some(first_y)) = (&image_block, image_first_y) {
+                if let BlockShown::Kitty(png) = &block.shown {
+                    if let Some((key, render)) = self.images.placement_keys(line) {
+                        self.images.placements.push(Placement {
+                            key,
+                            render,
+                            line,
+                            rect: Rect::new(self.geo.text.x, first_y, block.cols.min(text_width), image_rows_shown),
+                            top_rows: image_first_row as u16,
+                            rows: block.rows,
+                            cols: block.cols,
+                            png: png.clone(),
+                            cell,
+                        });
+                    }
+                }
+            }
             scroll = Scroll { line: line + 1, row: 0 };
         }
         let first_line = shown.first().map_or(0, |row| row.line);
@@ -614,7 +668,9 @@ impl EditorItem {
         }
 
         let index = self.geo.rows.iter().position(|row| row.line == cursor_position.line && row.row == cursor_position.row)?;
-        let col = cursor_position.col.checked_sub(self.left).filter(|col| *col < text_width as usize)?;
+        // The cursor of an image line stands at the picture's top-left corner.
+        let on_image = render_md && self.images.rows(cursor_position.line).is_some();
+        let col = if on_image { 0 } else { cursor_position.col.checked_sub(self.left).filter(|col| *col < text_width as usize)? };
         let shape = if self.modal && !self.insert { CursorShape::Block } else { CursorShape::Bar };
         Some(Cursor { col: self.geo.text.x + col as u16, row: body.y + index as u16, shape })
     }

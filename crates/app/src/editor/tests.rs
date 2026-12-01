@@ -1574,3 +1574,136 @@ fn markdown_tables_render_aligned_in_nav_mode() {
     assert!(rendered.contains("│ core  │  12   │     ok │"), "missing aligned first body row:\n{rendered}");
     assert!(rendered.contains("│ app   │   3   │  ready │"), "missing aligned second body row:\n{rendered}");
 }
+
+/// A solid-colour PNG as a `data:` URI line, the way a note app embeds a picture.
+fn png_data_uri(width: u32, height: u32, rgba: [u8; 4]) -> String {
+    use base64::Engine as _;
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(width, height, image::Rgba(rgba)))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
+}
+
+/// Draw until the images have been read and drawn (or fail after a while).
+fn settle_images(item: &mut EditorItem, harness: &mut Harness, width: u16, height: u16) -> (String, Option<Cursor>, ratatui::buffer::Buffer) {
+    let started = Instant::now();
+    loop {
+        let frame = harness.draw(item, width, height);
+        harness.project.poll();
+        item.tick(&mut harness.cx());
+        if !frame.0.contains("loading") || started.elapsed() > Duration::from_secs(20) {
+            // One more frame so a render finished in the tick above is drawn.
+            std::thread::sleep(Duration::from_millis(50));
+            harness.project.poll();
+            item.tick(&mut harness.cx());
+            return harness.draw(item, width, height);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn markdown_data_uri_images_render_in_nav_mode_instead_of_their_base64() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.vim_mode = true;
+    harness.settings.breadcrumbs = false;
+    // 200 x 100 px is 20 x 5 cells at the tests' 10 x 20 px cell.
+    let doc = format!("# Title\n\n![chart]({})\n\nAfter the picture.\n", png_data_uri(200, 100, [220, 30, 30, 255]));
+    let mut item = EditorItem::page("notes.md", &doc, Some("Markdown"), &mut harness.cx());
+    let (text, _, buf) = settle_images(&mut item, &mut harness, 70, 20);
+    assert!(!text.contains("base64"), "the raw data URI must not be shown:\n{text}");
+    assert!(!text.contains("loading"), "the image should have loaded:\n{text}");
+    assert!(text.contains("After the picture."), "text after the image is still shown:\n{text}");
+    // The picture is drawn as half blocks (the tests' terminal has no graphics).
+    let blocks = (0..buf.area.height).flat_map(|y| (0..buf.area.width).map(move |x| (x, y))).filter(|&(x, y)| buf[(x, y)].symbol() == "▀").count();
+    assert!(blocks >= 20 * 5, "expected a 20 x 5 block of half-block cells, saw {blocks}:\n{text}");
+    // Title, blank, 5 picture rows, blank, text: the text sits below the whole picture.
+    let rows: Vec<&str> = text.lines().collect();
+    let after = rows.iter().position(|r| r.contains("After the picture.")).unwrap();
+    let title = rows.iter().position(|r| r.contains("Title")).unwrap();
+    assert!(after - title >= 8, "the image takes {} rows, not its source's one:\n{text}", after - title);
+}
+
+#[test]
+fn markdown_images_are_plain_text_again_in_edit_mode_and_inside_code_fences() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.vim_mode = true;
+    harness.settings.breadcrumbs = false;
+    let doc = "```\n![fenced](nope.png)\n```\n\n![real](nope.png)\n";
+    let mut item = EditorItem::page("notes.md", doc, Some("Markdown"), &mut harness.cx());
+    let (text, _, _) = settle_images(&mut item, &mut harness, 70, 12);
+    assert!(text.contains("![fenced](nope.png)") || text.contains("fenced"), "a fenced image line stays text:\n{text}");
+    assert!(text.contains("[image] real"), "the real one becomes an image line:\n{text}");
+    assert!(!text.contains("![real]"), "its source is hidden:\n{text}");
+    item.insert = true;
+    let (text, _, _) = harness.draw(&mut item, 70, 12);
+    assert!(text.contains("![real](nope.png)"), "edit mode shows the source:\n{text}");
+}
+
+#[test]
+fn markdown_images_resolve_relative_paths_and_scroll_past_tall_pictures() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.vim_mode = true;
+    harness.settings.breadcrumbs = false;
+    // 100 x 600 px is 10 x 30 cells: taller than the 12-row view, so it is shrunk to fit.
+    image::RgbaImage::from_pixel(100, 600, image::Rgba([30, 30, 220, 255])).save(dir.path().join("tall one.png")).unwrap();
+    let doc_path = file(&dir, "doc.md", "intro\n\n![tall](tall%20one.png)\n\nafter\n");
+    let mut item = EditorItem::open(&doc_path, &mut harness.cx()).unwrap();
+    let (text, _, buf) = settle_images(&mut item, &mut harness, 60, 12);
+    assert!(text.contains("intro"), "{text}");
+    let blocks = (0..buf.area.height).flat_map(|y| (0..buf.area.width).map(move |x| (x, y))).filter(|&(x, y)| buf[(x, y)].symbol() == "▀").count();
+    assert!(blocks > 0, "the picture was drawn from its relative path:\n{text}");
+    assert!(item.rows_in(2) <= 12 * 85 / 100 + 1, "a tall picture is capped to the view: {} rows", item.rows_in(2));
+    // Scroll down through it: intro and a blank row, then all but the picture's last row.
+    let rows = item.rows_in(2);
+    item.scroll_by(2 + rows as isize - 1);
+    let (text, _, buf) = harness.draw(&mut item, 60, 12);
+    assert!(text.contains("after"), "scrolling reaches the text below the picture:\n{text}");
+    assert!(!text.contains("intro"), "{text}");
+    let top_row_blocks = (0..buf.area.width).filter(|&x| buf[(x, 0)].symbol() == "▀").count();
+    assert!(top_row_blocks > 0, "the picture's last row is still drawn at the top:\n{text}");
+}
+
+#[test]
+fn kitty_placements_crop_the_picture_as_it_scrolls_off_the_top() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.vim_mode = true;
+    harness.settings.breadcrumbs = false;
+    // 400 x 200 px: 40 x 10 cells at the tests' 10 x 20 px cells.
+    let doc = format!("one\n\n![pic]({})\n\ntwo\n", png_data_uri(400, 200, [10, 200, 10, 255]));
+    let mut item = EditorItem::page("notes.md", &doc, Some("Markdown"), &mut harness.cx());
+    item.images.force_kitty = true;
+    let (text, _, buf) = settle_images(&mut item, &mut harness, 70, 30);
+    // Graphics are drawn by the terminal, so the cells under the picture stay blank.
+    assert!(!(0..buf.area.height).any(|y| (0..buf.area.width).any(|x| buf[(x, y)].symbol() == "▀")), "{text}");
+    let images = item.kitty_images();
+    assert_eq!(images.len(), 1, "{text}");
+    let whole = &images[0];
+    assert_eq!((whole.rect.width, whole.rect.height), (40, 10));
+    assert_eq!((whole.crop_y_px, whole.crop_h_px, whole.width_px), (0, 200, 400));
+    let decoded = image::load_from_memory(&whole.png).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (400, 200));
+    let top_y = whole.rect.y;
+
+    // Scroll 5 rows: one, blank, then the picture's first 3 rows are off the top.
+    item.scroll_by(5);
+    harness.draw(&mut item, 70, 30);
+    let cropped = item.kitty_images();
+    assert_eq!(cropped.len(), 1);
+    let part = &cropped[0];
+    assert_eq!(part.id, whole.id, "the same stored picture is cropped, not re-sent");
+    assert_eq!(part.rect.height, 10 - 3);
+    assert_eq!(part.crop_y_px, 3 * 20);
+    assert_eq!(part.crop_h_px, 7 * 20);
+    assert!(part.rect.y < top_y, "the picture moved up");
+
+    // Scrolled far enough, the picture is gone and nothing is left to draw.
+    item.scroll_by(20);
+    harness.draw(&mut item, 70, 30);
+    assert!(item.kitty_images().is_empty());
+}

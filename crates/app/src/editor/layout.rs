@@ -63,6 +63,9 @@ impl EditorItem {
 
     /// How many soft-wrap rows `line` takes.
     pub(super) fn rows_in(&self, line: usize) -> usize {
+        if let Some(rows) = self.images.rows(line) {
+            return rows;
+        }
         if self.wrapping() {
             self.editor.line_rows(line).len().max(1)
         } else {
@@ -95,7 +98,7 @@ impl EditorItem {
     /// `pos` moved down by `n` rows, stopping at the last row of the file.
     pub(super) fn advance(&self, pos: Scroll, n: usize) -> Scroll {
         let last = self.editor.buffer().len_lines().saturating_sub(1);
-        if !self.wrapping() {
+        if !self.wrapping() && !self.images.any() {
             return Scroll { line: (pos.line + n).min(last), row: 0 };
         }
         let mut pos = pos;
@@ -113,7 +116,7 @@ impl EditorItem {
 
     /// `pos` moved up by `n` rows, stopping at the top of the file.
     pub(super) fn retreat(&self, pos: Scroll, n: usize) -> Scroll {
-        if !self.wrapping() {
+        if !self.wrapping() && !self.images.any() {
             return Scroll { line: pos.line.saturating_sub(n), row: 0 };
         }
         let mut pos = pos;

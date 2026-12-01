@@ -183,6 +183,10 @@ pub struct App {
     cursor_shape: Option<seq::CursorShape>,
     /// Last Kitty Graphics Protocol image transmitted to the host terminal.
     kitty_image_key: Option<crate::items::image::KittyImageKey>,
+    /// Markdown images the terminal holds (Kitty image ids) and the placements shown, each
+    /// with the cells and crop it was placed with.
+    kitty_md_data: std::collections::HashSet<u32>,
+    kitty_md_placed: std::collections::HashMap<(u32, u32), (u16, u16, u16, u16, u32, u32)>,
     /// Background TTS playback owned by this window (for `--speak` / code-walkthrough).
     speaker: crate::tts::Speaker,
     dirty: bool,
@@ -395,6 +399,8 @@ impl App {
             terminal_palette: bakedit_core::TerminalPalette::default(),
             cursor_shape: None,
             kitty_image_key: None,
+            kitty_md_data: std::collections::HashSet::new(),
+            kitty_md_placed: std::collections::HashMap::new(),
             speaker: crate::tts::Speaker::new(),
             dirty: true,
             quit: false,
@@ -1004,9 +1010,51 @@ impl App {
                 }
             }
         }
+        let markdown_images = self.shell.kitty_markdown_images();
+        let sync = self.markdown_image_sequences(&markdown_images);
+        if !sync.is_empty() {
+            self.screen.backend_mut().write_all(&sync)?;
+        }
         let backend = self.screen.backend_mut();
         backend.write_all(seq::SYNC_END.as_bytes())?;
         backend.flush()
+    }
+
+    /// The Kitty graphics commands that bring the terminal's Markdown images from what it
+    /// shows now to `wanted`: move or drop placements that changed, free pictures no line
+    /// shows, store new ones once, and place them. Empty when nothing changed.
+    fn markdown_image_sequences(&mut self, wanted: &[crate::editor::MdKittyImage]) -> Vec<u8> {
+        use crate::items::image as protocol;
+        let placed_as = |image: &crate::editor::MdKittyImage| {
+            (image.rect.x, image.rect.y, image.rect.width, image.rect.height, image.crop_y_px, image.crop_h_px)
+        };
+        let mut out = Vec::new();
+        let stale: Vec<(u32, u32)> = self
+            .kitty_md_placed
+            .iter()
+            .filter(|(key, placed)| !wanted.iter().any(|image| (image.id, image.placement) == **key && placed_as(image) == **placed))
+            .map(|(key, _)| *key)
+            .collect();
+        for (id, placement) in stale {
+            out.extend(protocol::delete_markdown_placement(id, placement));
+            self.kitty_md_placed.remove(&(id, placement));
+        }
+        let gone: Vec<u32> = self.kitty_md_data.iter().filter(|id| !wanted.iter().any(|image| image.id == **id)).copied().collect();
+        for id in gone {
+            out.extend(protocol::delete_markdown_image(id));
+            self.kitty_md_data.remove(&id);
+        }
+        for image in wanted {
+            if self.kitty_md_data.insert(image.id) {
+                out.extend(protocol::transmit_markdown_image(image.id, &image.png));
+            }
+            let key = (image.id, image.placement);
+            if !self.kitty_md_placed.contains_key(&key) {
+                out.extend(protocol::place_markdown_image(image.id, image.placement, image.rect, image.crop_y_px, image.crop_h_px, image.width_px));
+                self.kitty_md_placed.insert(key, placed_as(image));
+            }
+        }
+        out
     }
 }
 
