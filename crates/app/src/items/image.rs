@@ -4,6 +4,10 @@
 //!
 //! Supports fit-to-pane, zoom (`+`/`-`/`0`/scroll), pan (arrows / `hjkl` / drag), live
 //! reload on disk changes, and opening externally (`o`).
+//!
+//! PDFs open in the same viewer: one page at a time, rasterized by [`crate::pdf`] (the first
+//! page at once, every later page on a background thread). `n`/`p`, page-down/page-up and
+//! space/shift-space turn pages; home/end jump to the first/last.
 
 use std::any::Any;
 use std::collections::hash_map::DefaultHasher;
@@ -16,8 +20,10 @@ use image::imageops::FilterType;
 use image::{ColorType, DynamicImage, GenericImageView, ImageEncoder, RgbaImage};
 use ratatui::layout::Rect;
 
+use crate::background::Task;
 use crate::chrome::Tab;
 use crate::icons::file_icon;
+use crate::pdf::{self, PdfSource, PAGE_LONG_SIDE};
 use crate::ui::{self, Canvas, Style};
 use crate::view::{Context, Cursor, Cx, Effect, FsChange, Item, ItemStatus, RenderCx, View};
 
@@ -140,6 +146,58 @@ pub fn encode_kitty_graphics(placement: &KittyImagePlacement) -> Vec<u8> {
     out
 }
 
+/// Escape sequence that stores `png` in the terminal under Kitty image `id` without showing
+/// it (`a=t`), for [`place_markdown_image`] to show parts of. Sent once per picture.
+pub fn transmit_markdown_image(id: u32, png: &[u8]) -> Vec<u8> {
+    let b64 = base64_encode(png);
+    let mut out = Vec::with_capacity(b64.len() + 256);
+    const CHUNK: usize = 4096;
+    let total = b64.len();
+    let mut offset = 0;
+    while offset < total {
+        let end = (offset + CHUNK).min(total);
+        let more = u8::from(end < total);
+        if offset == 0 {
+            out.extend_from_slice(format!("\x1b_Ga=t,f=100,i={id},q=2,m={more};").as_bytes());
+        } else {
+            out.extend_from_slice(format!("\x1b_Gm={more};").as_bytes());
+        }
+        out.extend_from_slice(&b64.as_bytes()[offset..end]);
+        out.extend_from_slice(b"\x1b\\");
+        offset = end;
+    }
+    out
+}
+
+/// Escape sequence that shows the stored image `id` as placement `placement` in the cells
+/// `rect` (0-based), cutting to `crop_h_px` pixel rows from row `crop_y_px` of a picture
+/// `width_px` wide: the part of a tall picture that is not scrolled off. The cursor is
+/// saved and put back, and does not move (`C=1`).
+pub fn place_markdown_image(id: u32, placement: u32, rect: Rect, crop_y_px: u32, crop_h_px: u32, width_px: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(160);
+    out.extend_from_slice(b"\x1b7");
+    out.extend_from_slice(format!("\x1b[{};{}H", rect.y + 1, rect.x + 1).as_bytes());
+    out.extend_from_slice(
+        format!(
+            "\x1b_Ga=p,i={id},p={placement},x=0,y={crop_y_px},w={width_px},h={crop_h_px},c={},r={},C=1,q=2\x1b\\",
+            rect.width, rect.height
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(b"\x1b8");
+    out
+}
+
+/// Escape sequence that removes one placement of image `id` but keeps the stored picture.
+pub fn delete_markdown_placement(id: u32, placement: u32) -> Vec<u8> {
+    format!("\x1b_Ga=d,d=i,i={id},p={placement},q=2\x1b\\").into_bytes()
+}
+
+/// Escape sequence that removes image `id`, its placements and its stored data.
+pub fn delete_markdown_image(id: u32) -> Vec<u8> {
+    format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\").into_bytes()
+}
+
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -173,18 +231,37 @@ pub struct ImageViewer {
     last_viewport: Rect,
     use_kitty_graphics: bool,
     cached_placement: Option<KittyImagePlacement>,
+    /// Set when the file is a PDF: the document and which page `pixels` shows.
+    pdf: Option<PdfState>,
+}
+
+/// What the viewer knows about the PDF it shows.
+struct PdfState {
+    source: PdfSource,
+    /// The page on screen (0-based). While a later page is still being drawn this is already
+    /// the page asked for, and `pixels` is the one before it.
+    page: usize,
+    /// The page being drawn on a background thread, and its number.
+    pending: Option<(usize, Task<Result<RgbaImage, String>>)>,
+    /// Why the last page could not be drawn, for the header.
+    error: Option<String>,
 }
 
 impl ImageViewer {
-    /// True if `path` has a supported image file extension.
+    /// True if `path` is an image file or a PDF.
     pub fn supports(path: &Path) -> bool {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| IMAGE_EXTENSIONS.iter().any(|&s| s.eq_ignore_ascii_case(ext)))
+        pdf::is_pdf(path)
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| IMAGE_EXTENSIONS.iter().any(|&s| s.eq_ignore_ascii_case(ext)))
     }
 
-    /// Load and decode an image from disk.
+    /// Load and decode an image (or the first page of a PDF) from disk.
     pub fn open(path: &Path) -> Result<ImageViewer, String> {
+        if pdf::is_pdf(path) {
+            return Self::open_pdf(path);
+        }
         let bytes = std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
         let file_size = bytes.len() as u64;
         let img = image::load_from_memory(&bytes)
@@ -214,10 +291,98 @@ impl ImageViewer {
             last_viewport: Rect::default(),
             use_kitty_graphics,
             cached_placement: None,
+            pdf: None,
         }
     }
 
+    /// Open a PDF at its first page. The page is drawn on this thread so the tab has
+    /// something to show at once.
+    fn open_pdf(path: &Path) -> Result<ImageViewer, String> {
+        let source = PdfSource::open(path)?;
+        let page = source.render_page(0, PAGE_LONG_SIDE)?;
+        let mut viewer = Self::from_dynamic(
+            path.to_path_buf(),
+            source.byte_len(),
+            DynamicImage::ImageRgba8(page),
+            kitty_graphics_supported(),
+        );
+        viewer.pdf = Some(PdfState { source, page: 0, pending: None, error: None });
+        Ok(viewer)
+    }
+
+    /// Turn to page `target` of a PDF (clamped to the document). The page is drawn on a
+    /// background thread; the old one stays on screen until it is ready. Does nothing for
+    /// an image or when already on that page.
+    fn goto_page(&mut self, target: usize, cx: &mut Cx<'_>) {
+        let Some(state) = self.pdf.as_mut() else { return };
+        let target = target.min(state.source.page_count() - 1);
+        let asked = state.pending.as_ref().map_or(state.page, |(page, _)| *page);
+        if target == asked {
+            return;
+        }
+        let source = state.source.clone();
+        state.page = target;
+        state.error = None;
+        state.pending = Some((target, cx.project.spawn(move || source.render_page(target, PAGE_LONG_SIDE))));
+    }
+
+    /// Step `delta` pages from the page asked for last.
+    fn turn_page(&mut self, delta: isize, cx: &mut Cx<'_>) {
+        let Some(state) = self.pdf.as_ref() else { return };
+        let asked = state.page as isize;
+        self.goto_page((asked + delta).max(0) as usize, cx);
+    }
+
+    /// Take a finished page into `pixels`. True when the picture changed.
+    fn collect_page(&mut self) -> bool {
+        let Some(state) = self.pdf.as_mut() else { return false };
+        let Some((page, task)) = state.pending.as_mut() else { return false };
+        let page = *page;
+        let Some(result) = task.poll() else {
+            if task.is_finished() {
+                // The worker died without an answer.
+                state.pending = None;
+                state.error = Some("the page could not be drawn".to_string());
+                return true;
+            }
+            return false;
+        };
+        state.pending = None;
+        match result {
+            Ok(image) => {
+                let (w, h) = image.dimensions();
+                self.width = w;
+                self.height = h;
+                self.pixels = image;
+                self.revision = self.revision.wrapping_add(1);
+                self.cached_placement = None;
+                self.reset_zoom();
+            }
+            Err(error) => {
+                state.page = page;
+                state.error = Some(error);
+            }
+        }
+        true
+    }
+
     fn reload(&mut self) {
+        if self.pdf.is_some() {
+            if let Ok(source) = PdfSource::open(&self.path) {
+                let keep = self.pdf.as_ref().map_or(0, |s| s.page).min(source.page_count() - 1);
+                if let Ok(image) = source.render_page(keep, PAGE_LONG_SIDE) {
+                    let (w, h) = image.dimensions();
+                    self.file_size = source.byte_len();
+                    self.width = w;
+                    self.height = h;
+                    self.pixels = image;
+                    self.revision = self.revision.wrapping_add(1);
+                    self.cached_placement = None;
+                    self.pdf = Some(PdfState { source, page: keep, pending: None, error: None });
+                }
+            }
+            return;
+        }
         if let Ok(bytes) = std::fs::read(&self.path) {
             if let Ok(img) = image::load_from_memory(&bytes) {
                 let (w, h) = img.dimensions();
@@ -445,16 +610,25 @@ impl View for ImageViewer {
             Some(z) => format!("{:.0}%", z * 100.0),
         };
         let quality = if self.use_kitty_graphics { "  ·  HQ" } else { "" };
+        let page_label = match &self.pdf {
+            Some(state) => {
+                let busy = if state.pending.is_some() { " …" } else { "" };
+                let error = state.error.as_deref().map(|e| format!("  ·  {e}")).unwrap_or_default();
+                format!("  ·  page {}/{}{busy}{error}", state.page + 1, state.source.page_count())
+            }
+            None => String::new(),
+        };
         let left = format!(
-            " {}  ·  {} × {}  ·  {}  ·  {}{}",
+            " {}{}  ·  {} × {}  ·  {}  ·  {}{}",
             self.title(),
+            page_label,
             self.width,
             self.height,
             format_bytes(self.file_size),
             zoom_label,
             quality
         );
-        let hints = "+/- zoom  0 fit  o open ";
+        let hints = if self.pdf.is_some() { "n/p page  +/- zoom  0 fit  o open " } else { "+/- zoom  0 fit  o open " };
         let hint_w = ui::width(hints) as u16;
         let left_max = area.width.saturating_sub(hint_w + 2);
         canvas.text_truncated(header.x, header.y, &left, Style::colors(cx.theme.text, header_bg), left_max);
@@ -568,8 +742,33 @@ impl View for ImageViewer {
                 cx.push(Effect::OpenExternally(self.path.to_string_lossy().into_owned()));
                 true
             }
+            Key::Char('n') | Key::PageDown if self.pdf.is_some() => {
+                self.turn_page(1, cx);
+                true
+            }
+            Key::Char('p') | Key::PageUp if self.pdf.is_some() => {
+                self.turn_page(-1, cx);
+                true
+            }
+            Key::Char(' ') if self.pdf.is_some() => {
+                let delta = if key.mods.contains(Mods::SHIFT) { -1 } else { 1 };
+                self.turn_page(delta, cx);
+                true
+            }
+            Key::Home if self.pdf.is_some() => {
+                self.goto_page(0, cx);
+                true
+            }
+            Key::End if self.pdf.is_some() => {
+                self.goto_page(usize::MAX, cx);
+                true
+            }
             _ => false,
         }
+    }
+
+    fn tick(&mut self, _cx: &mut Cx<'_>) -> bool {
+        self.collect_page()
     }
 
     fn handle_mouse(&mut self, event: &MouseEvent, _area: Rect, _cx: &mut Cx<'_>) -> bool {
@@ -621,8 +820,12 @@ impl Item for ImageViewer {
     }
 
     fn status(&self) -> ItemStatus {
+        let language = match &self.pdf {
+            Some(state) => format!("PDF page {}/{}", state.page + 1, state.source.page_count()),
+            None => format!("Image {}×{}", self.width, self.height),
+        };
         ItemStatus {
-            language: Some(format!("Image {}×{}", self.width, self.height)),
+            language: Some(language),
             ..ItemStatus::default()
         }
     }
@@ -694,6 +897,20 @@ mod tests {
             .flat_map(|y| (0..area.width).map(move |x| (x, y)))
             .any(|(x, y)| buf[(x, y)].symbol() == "▀" || buf[(x, y)].symbol() == "▄");
         assert!(has_half_block, "expected half-block image cells");
+    }
+
+    #[test]
+    fn markdown_image_commands_store_place_and_delete() {
+        let store = String::from_utf8(transmit_markdown_image(77, &[1, 2, 3])).unwrap();
+        assert_eq!(store, "\x1b_Ga=t,f=100,i=77,q=2,m=0;AQID\x1b\\");
+        let place = String::from_utf8(place_markdown_image(77, 5, Rect::new(10, 4, 30, 6), 60, 120, 300)).unwrap();
+        assert_eq!(place, "\x1b7\x1b[5;11H\x1b_Ga=p,i=77,p=5,x=0,y=60,w=300,h=120,c=30,r=6,C=1,q=2\x1b\\\x1b8");
+        assert_eq!(delete_markdown_placement(77, 5), b"\x1b_Ga=d,d=i,i=77,p=5,q=2\x1b\\".to_vec());
+        assert_eq!(delete_markdown_image(77), b"\x1b_Ga=d,d=I,i=77,q=2\x1b\\".to_vec());
+        // A big picture goes out in chunks of at most 4096 base64 bytes, flagged as more to come.
+        let big = String::from_utf8(transmit_markdown_image(1, &vec![7u8; 9000])).unwrap();
+        assert_eq!(big.matches("\x1b_G").count(), 3, "9000 bytes are 12000 base64 chars: chunks of 4096, 4096 and 3808");
+        assert!(big.contains(",m=1;") && big.ends_with("\x1b\\"));
     }
 
     #[test]

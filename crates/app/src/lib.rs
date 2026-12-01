@@ -27,6 +27,7 @@ pub mod mermaid;
 pub mod minimap;
 pub mod onboarding;
 pub mod paint;
+pub mod pdf;
 pub mod pane;
 pub mod panels;
 pub mod picker;

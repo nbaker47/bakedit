@@ -21,11 +21,13 @@ bakedit-herdr = { path = "crates/herdr" }
 alacritty_terminal = "0.26"
 anyhow = "1"
 arboard = "3"
+base64 = "0.22"
 bitflags = "2"
 crossbeam-channel = "0.5"
 crossterm = "0.29"
 dirs = "7"
 globset = "0.4"
+hayro = { version = "0.9", features = ["embed-fonts"] }
 gltf = "1.4"
 grep-matcher = "0.1"
 grep-regex = "0.1"
