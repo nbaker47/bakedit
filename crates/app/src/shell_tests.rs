@@ -590,7 +590,7 @@ fn the_frame_has_every_part() {
     shell.usage = vec![crate::usage::Vendor {
         short: "cld".into(),
         name: "Claude".into(),
-        meters: vec![crate::usage::Meter { window: "7d".into(), percent: 28.0, reset_at: None }],
+        meters: vec![crate::usage::Meter { window: "7d".into(), percent: 28.0, value: None, reset_at: None }],
         error: None,
     }];
     let text = frame(&mut shell, 200, 30);

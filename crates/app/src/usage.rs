@@ -5,17 +5,19 @@
 //! `ai-usagebar usage --json` (the "AI Usage" menu-bar app) reports every subscription it is
 //! configured for. What it does not report is read elsewhere: Claude's figures from the
 //! cache its status line writes, Antigravity's from `antigravity-usage --json` (as the
-//! user's own `ai-usage-monitor` does), and Codex's from the rate limits its CLI logs with
-//! every session.
+//! user's own `ai-usage-monitor` does), Cursor's personal credit pool from its dashboard
+//! summary when available, and Codex's from the rate limits its CLI logs with every session.
 //!
 //! The strip always shows the four subscriptions the user has (Claude, Antigravity, Cursor,
 //! Codex), in that order: one with no numbers shows a dash rather than disappearing.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bakedit_core::{Rgb, Theme};
+use base64::Engine as _;
 use ratatui::layout::Rect;
 use serde_json::Value;
 
@@ -32,8 +34,17 @@ pub struct Meter {
     pub window: String,
     /// 0..=100.
     pub percent: f32,
+    /// Optional value label shown instead of `percent%` (e.g. `"$2.03/$500"` for a credit pool).
+    pub value: Option<String>,
     /// When the window resets, seconds since the epoch.
     pub reset_at: Option<i64>,
+}
+
+impl Meter {
+    /// Text drawn next to the bar: [`Meter::value`] when set, otherwise `percent` as a whole percent.
+    fn value_text(&self) -> String {
+        self.value.clone().unwrap_or_else(|| format!("{:.0}%", self.percent))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -129,6 +140,7 @@ pub fn parse_usagebar(text: &str) -> Option<Vec<Vendor>> {
                 Meter {
                     window: window_name(secs, label),
                     percent: percent.clamp(0.0, 100.0) as f32,
+                    value: None,
                     reset_at: metric.get("reset_at").and_then(Value::as_str).and_then(parse_rfc3339),
                 },
             );
@@ -160,6 +172,7 @@ pub fn parse_claude_cache(text: &str) -> Option<Vendor> {
             Meter {
                 window: window.to_string(),
                 percent: percent.clamp(0.0, 100.0) as f32,
+                value: None,
                 reset_at: limit.get("resets_at").and_then(Value::as_i64),
             },
         ));
@@ -192,7 +205,7 @@ pub fn parse_antigravity(text: &str, now: i64) -> Option<Vec<Vendor>> {
         let reset_at = model.get("timeUntilResetMs").and_then(Value::as_i64).map(|ms| now + ms / 1000);
         let meter = (
             Some(18_000u64),
-            Meter { window: "5h".into(), percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0) as f32, reset_at },
+            Meter { window: "5h".into(), percent: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0) as f32, value: None, reset_at },
         );
         let id = ["modelId", "label", "displayName"].iter().filter_map(|key| model.get(*key).and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
         if is_claude_pool(&id) {
@@ -266,7 +279,7 @@ pub fn parse_codex_line(line: &str, now: i64) -> Option<Vendor> {
             continue;
         }
         let secs = minutes.map(|m| m * 60);
-        meters.push((secs, Meter { window: window_name(secs, key), percent: percent.clamp(0.0, 100.0) as f32, reset_at }));
+        meters.push((secs, Meter { window: window_name(secs, key), percent: percent.clamp(0.0, 100.0) as f32, value: None, reset_at }));
     }
     let error = meters.is_empty().then(|| "no Codex use since its limits last reset".to_string());
     Some(Vendor { short: "cdx".into(), name: "Codex".into(), meters: fullest_per_window(meters), error })
@@ -303,19 +316,76 @@ pub fn codex_usage(codex_home: &std::path::Path, now: i64) -> Option<Vendor> {
     None
 }
 
+/// Format a cent amount as a compact dollar string (`$500`, `$0`, `$2.03`).
+pub fn format_dollars(cents: u64) -> String {
+    if cents.is_multiple_of(100) {
+        format!("${}", cents / 100)
+    } else {
+        format!("${:.2}", cents as f64 / 100.0)
+    }
+}
+
+/// Extract the Cursor user ID from the `sub` claim of a JWT access token
+/// (e.g. `"auth0|user_01ABC"` -> `"user_01ABC"`). Returns `None` on malformed tokens.
+pub fn jwt_user_id(token: &str) -> Option<String> {
+    let payload_b64 = token.split('.').nth(1)?.trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
+    let payload: Value = serde_json::from_slice(&bytes).ok()?;
+    let sub = payload.get("sub")?.as_str()?;
+    let id = sub.rsplit('|').next()?.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Cursor's personal monthly credit pool from `https://cursor.com/api/usage-summary`:
+/// reads `individualUsage.overall.{used, limit}` (in cents) and `billingCycleEnd`.
+/// Returns `None` when the summary has no enabled individual pool with a positive limit.
+pub fn parse_cursor_usage_summary(text: &str) -> Option<Vendor> {
+    let document: Value = serde_json::from_str(text).ok()?;
+    let overall = document.get("individualUsage")?.get("overall")?;
+    if overall.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let as_cents = |key: &str| {
+        overall.get(key).and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0).map(|f| f.round() as u64)))
+    };
+    let limit = as_cents("limit")?;
+    if limit == 0 {
+        return None;
+    }
+    let used = as_cents("used").unwrap_or(0);
+    let percent = ((used as f64 / limit as f64) * 100.0).clamp(0.0, 100.0) as f32;
+    let value = Some(format!("{}/{}", format_dollars(used), format_dollars(limit)));
+    let reset_at = document.get("billingCycleEnd").and_then(Value::as_str).and_then(parse_rfc3339);
+    Some(Vendor {
+        short: "cur".into(),
+        name: "Cursor".into(),
+        meters: vec![Meter { window: "mo".into(), percent, value, reset_at }],
+        error: None,
+    })
+}
+
 fn find_tool(name: &str, extra: &[&str]) -> Option<PathBuf> {
     crate::format::which(name).or_else(|| extra.iter().map(PathBuf::from).find(|p| p.exists()))
 }
 
 /// Run a command and return its stdout, giving up after [`TOOL_TIMEOUT`].
 fn run(program: &PathBuf, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
+    run_with_stdin(program, args, None)
+}
+
+/// Run a command with optional stdin bytes and return its stdout, giving up after [`TOOL_TIMEOUT`].
+fn run_with_stdin(program: &PathBuf, args: &[&str], stdin_bytes: Option<&[u8]>) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+        }
+    }
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
@@ -336,6 +406,55 @@ fn run(program: &PathBuf, args: &[&str]) -> Option<String> {
         }
     }
     reader.join().ok()
+}
+
+/// Read Cursor's access token from the macOS Keychain (`cursor-access-token`), falling back to
+/// Cursor's `state.vscdb` SQLite store when available.
+fn cursor_access_token(home: Option<&Path>) -> Option<String> {
+    if let Some(security) = find_tool("security", &["/usr/bin/security"]) {
+        if let Some(token) = run(&security, &["find-generic-password", "-s", "cursor-access-token", "-w"]) {
+            let token = token.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    let home = home?;
+    let sqlite = find_tool("sqlite3", &["/usr/bin/sqlite3"])?;
+    for rel in [
+        "Library/Application Support/Cursor/User/globalStorage/state.vscdb",
+        ".config/Cursor/User/globalStorage/state.vscdb",
+    ] {
+        let db = home.join(rel);
+        if !db.exists() {
+            continue;
+        }
+        let Some(db_str) = db.to_str() else { continue };
+        let query = "SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken' LIMIT 1;";
+        if let Some(token) = run(&sqlite, &["-readonly", db_str, query]) {
+            let token = token.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Fetch Cursor's personal credit pool from `https://cursor.com/api/usage-summary`.
+/// Passes the session cookie via `curl -K -` stdin so the token never appears in process args.
+fn cursor_usage(home: Option<&Path>) -> Option<Vendor> {
+    let token = cursor_access_token(home)?;
+    let user_id = jwt_user_id(&token)?;
+    if token.contains(['"', '\r', '\n']) || user_id.contains(['"', '\r', '\n']) {
+        return None;
+    }
+    let curl = find_tool("curl", &["/usr/bin/curl"])?;
+    let config = format!(
+        "header = \"Accept: application/json\"\nheader = \"Cookie: WorkosCursorSessionToken={user_id}%3A%3A{token}\"\n"
+    );
+    let out = run_with_stdin(&curl, &["-sS", "--max-time", "10", "-K", "-", "https://cursor.com/api/usage-summary"], Some(config.as_bytes()))?;
+    parse_cursor_usage_summary(&out)
 }
 
 fn now_unix() -> i64 {
@@ -363,6 +482,12 @@ pub fn fetch() -> Vec<Vendor> {
             vendors.retain(|v| !is_vendor(v, "agy", "Antigravity") && v.short != AGY_CLAUDE);
             vendors.extend(found);
         }
+    }
+    // Prefer Cursor's personal credit pool (individualUsage.overall) over ai-usagebar's
+    // Cursor entry, which reports 0% team included-quota meters on Enterprise plans.
+    if let Some(vendor) = cursor_usage(home.as_deref()) {
+        vendors.retain(|v| !is_vendor(v, "cur", "Cursor"));
+        vendors.push(vendor);
     }
     if !has(&vendors, "cdx", "Codex") {
         let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|home| home.join(".codex")));
@@ -451,7 +576,7 @@ fn vendor_width(vendor: &Vendor, detail: Detail, bar: u16, now: i64) -> u16 {
         if detail != Detail::NumbersOnly {
             width += bar + 1;
         }
-        width += format!("{:.0}%", meter.percent).len() as u16;
+        width += ui::width(&meter.value_text()) as u16;
         if detail == Detail::Full {
             if let Some(reset) = meter.reset_at {
                 width += 1 + countdown(reset - now).len() as u16;
@@ -545,7 +670,8 @@ pub fn render_inline(canvas: &mut Canvas<'_>, area: Rect, vendors: &[Vendor], no
                 }
                 x += BAR + 1;
             }
-            x += canvas.text(x, area.y, &format!("{:.0}%", meter.percent), Style::colors(color, bg), 5);
+            let value = meter.value_text();
+            x += canvas.text(x, area.y, &value, Style::colors(color, bg), ui::width(&value) as u16);
             if detail == Detail::Full {
                 if let Some(reset) = meter.reset_at {
                     x += 1;
@@ -615,7 +741,8 @@ pub fn render(canvas: &mut Canvas<'_>, area: Rect, vendors: &[Vendor], now: i64,
                 }
                 x += BAR + 1;
             }
-            x += canvas.text(x, area.y, &format!("{:.0}%", meter.percent), Style::colors(color, bg), 5);
+            let value = meter.value_text();
+            x += canvas.text(x, area.y, &value, Style::colors(color, bg), ui::width(&value) as u16);
             if detail == Detail::Full {
                 if let Some(reset) = meter.reset_at {
                     x += 1;
@@ -704,7 +831,7 @@ mod tests {
     #[test]
     fn the_four_subscriptions_are_always_there_in_order() {
         let found = parse_usagebar(USAGEBAR).unwrap();
-        let meter = Meter { window: "5h".into(), percent: 3.0, reset_at: None };
+        let meter = Meter { window: "5h".into(), percent: 3.0, value: None, reset_at: None };
         let extra = Vendor { short: "zzz".into(), name: "Other".into(), meters: vec![meter], error: None };
         let unused = Vendor { short: "opr".into(), name: "Not set up".into(), meters: Vec::new(), error: Some("no key".into()) };
         let mut reordered = vec![extra.clone(), found[3].clone(), unused, found[0].clone()];
@@ -816,10 +943,65 @@ mod tests {
         let vendors = vec![Vendor {
             short: "agy".into(),
             name: "Antigravity".into(),
-            meters: vec![Meter { window: "5h".into(), percent: 1.0, reset_at: None }, Meter { window: "7d".into(), percent: 0.0, reset_at: None }],
+            meters: vec![
+                Meter { window: "5h".into(), percent: 1.0, value: None, reset_at: None },
+                Meter { window: "7d".into(), percent: 0.0, value: None, reset_at: None },
+            ],
             error: None,
         }];
         let (text, _) = draw(&vendors, 60);
         assert_eq!(text, " agy 5h ▰▱▱▱▱▱ 1% 7d ▱▱▱▱▱▱ 0%");
+    }
+
+    #[test]
+    fn formats_dollars_compactly() {
+        assert_eq!(format_dollars(0), "$0");
+        assert_eq!(format_dollars(190), "$1.90");
+        assert_eq!(format_dollars(203), "$2.03");
+        assert_eq!(format_dollars(50_000), "$500");
+        assert_eq!(format_dollars(12_550), "$125.50");
+    }
+
+    #[test]
+    fn extracts_user_id_from_jwt() {
+        // Payload: {"sub":"auth0|user_01ABC"}
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"auth0|user_01ABC"}"#);
+        let token = format!("hdr.{payload}.sig");
+        assert_eq!(jwt_user_id(&token).as_deref(), Some("user_01ABC"));
+        // Plain sub without provider prefix.
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"user_plain"}"#);
+        assert_eq!(jwt_user_id(&format!("h.{payload}.s")).as_deref(), Some("user_plain"));
+        assert_eq!(jwt_user_id("not-a-jwt"), None);
+    }
+
+    #[test]
+    fn reads_and_draws_cursor_personal_credit_pool() {
+        let summary = r#"{
+            "billingCycleStart":"2026-12-01T00:00:00.000Z",
+            "billingCycleEnd":"2027-01-01T00:00:00.000Z",
+            "membershipType":"enterprise",
+            "limitType":"team",
+            "individualUsage":{"overall":{"enabled":true,"used":203,"limit":50000,"remaining":49797}},
+            "teamUsage":{"onDemand":{"enabled":true,"used":0,"limit":580000,"remaining":580000}}
+        }"#;
+        let cursor = parse_cursor_usage_summary(summary).unwrap();
+        assert_eq!(cursor.short, "cur");
+        assert_eq!(cursor.meters.len(), 1);
+        assert_eq!(cursor.meters[0].window, "mo");
+        assert_eq!(cursor.meters[0].value.as_deref(), Some("$2.03/$500"));
+        assert!((cursor.meters[0].percent - 0.406).abs() < 0.01);
+        assert_eq!(cursor.meters[0].reset_at, parse_rfc3339("2027-01-01T00:00:00.000Z"));
+        // Draws full bar, value label, and countdown without truncating the dollar text.
+        let (text, _) = draw(&[cursor.clone()], 60);
+        assert_eq!(text, " cur mo ▰▱▱▱▱▱ $2.03/$500 38d21h");
+        // Narrower widths drop countdown then bar while keeping the dollar label intact.
+        let (text, _) = draw(&[cursor.clone()], 28);
+        assert_eq!(text, " cur mo ▰▱▱▱▱▱ $2.03/$500");
+        let (text, _) = draw(&[cursor], 20);
+        assert_eq!(text, " cur mo $2.03/$500");
+        // Disabled or missing individual pool returns None so ai-usagebar remains the fallback.
+        assert!(parse_cursor_usage_summary(r#"{"individualUsage":{"overall":{"enabled":false,"used":0,"limit":50000}}}"#).is_none());
+        assert!(parse_cursor_usage_summary(r#"{"individualUsage":{"overall":{"enabled":true,"used":0,"limit":0}}}"#).is_none());
+        assert!(parse_cursor_usage_summary("{}").is_none());
     }
 }
