@@ -171,7 +171,8 @@ pub fn chime_candidates(event: EyeTimerEvent) -> &'static [&'static str] {
             "/usr/share/sounds/freedesktop/stereo/bell.oga",
         ],
         EyeTimerEvent::BreakFinished => &[
-            "/System/Library/Sounds/Tink.aiff",
+            "/System/Library/Sounds/Ping.aiff",
+            "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga",
             "/usr/share/sounds/freedesktop/stereo/message.oga",
             "/usr/share/sounds/freedesktop/stereo/bell.oga",
         ],
@@ -219,7 +220,7 @@ fn try_play_os_chime(event: EyeTimerEvent) -> bool {
 
     if cfg!(target_os = "macos") {
         if let Some(sound) = chime_candidates(event).iter().copied().find(|p| Path::new(p).exists()) {
-            return run("/usr/bin/afplay", &["-v", "0.6", sound]);
+            return run("/usr/bin/afplay", &["-v", "1.0", sound]);
         }
         return false;
     }
@@ -227,7 +228,7 @@ fn try_play_os_chime(event: EyeTimerEvent) -> bool {
     // Linux / BSD: prefer libcanberra event sounds, then PipeWire / PulseAudio on freedesktop audio.
     let event_id = match event {
         EyeTimerEvent::BreakStarted => "complete",
-        EyeTimerEvent::BreakFinished => "message",
+        EyeTimerEvent::BreakFinished => "message-new-instant",
         EyeTimerEvent::Tick => return true,
     };
     if run("canberra-gtk-play", &["-i", event_id]) {
