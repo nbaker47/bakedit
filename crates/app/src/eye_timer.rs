@@ -162,6 +162,87 @@ impl EyeTimer {
     }
 }
 
+/// Candidate system sound paths for a break transition on macOS and Linux.
+pub fn chime_candidates(event: EyeTimerEvent) -> &'static [&'static str] {
+    match event {
+        EyeTimerEvent::BreakStarted => &[
+            "/System/Library/Sounds/Glass.aiff",
+            "/usr/share/sounds/freedesktop/stereo/complete.oga",
+            "/usr/share/sounds/freedesktop/stereo/bell.oga",
+        ],
+        EyeTimerEvent::BreakFinished => &[
+            "/System/Library/Sounds/Tink.aiff",
+            "/usr/share/sounds/freedesktop/stereo/message.oga",
+            "/usr/share/sounds/freedesktop/stereo/bell.oga",
+        ],
+        EyeTimerEvent::Tick => &[],
+    }
+}
+
+/// Play a gentle non-blocking chime for break start/finish (macOS `afplay`, Linux
+/// `canberra-gtk-play` / `pw-play` / `paplay`, with a `/dev/tty` BEL fallback that
+/// also works over SSH). No-op in tests.
+pub fn play_chime(event: EyeTimerEvent) {
+    #[cfg(not(test))]
+    {
+        if matches!(event, EyeTimerEvent::Tick) {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("bakedit-eye-chime".into()).spawn(move || {
+            let played = try_play_os_chime(event);
+            if !played {
+                // Terminal BEL fallback works on any OS and over SSH.
+                if let Ok(mut tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty") {
+                    let _ = std::io::Write::write_all(&mut tty, b"\x07");
+                }
+            }
+        });
+    }
+    #[cfg(test)]
+    let _ = event;
+}
+
+#[cfg(not(test))]
+fn try_play_os_chime(event: EyeTimerEvent) -> bool {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let run = |program: &str, args: &[&str]| -> bool {
+        Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+
+    if cfg!(target_os = "macos") {
+        if let Some(sound) = chime_candidates(event).iter().copied().find(|p| Path::new(p).exists()) {
+            return run("/usr/bin/afplay", &["-v", "0.6", sound]);
+        }
+        return false;
+    }
+
+    // Linux / BSD: prefer libcanberra event sounds, then PipeWire / PulseAudio on freedesktop audio.
+    let event_id = match event {
+        EyeTimerEvent::BreakStarted => "complete",
+        EyeTimerEvent::BreakFinished => "message",
+        EyeTimerEvent::Tick => return true,
+    };
+    if run("canberra-gtk-play", &["-i", event_id]) {
+        return true;
+    }
+    if let Some(sound) = chime_candidates(event).iter().copied().find(|p| Path::new(p).exists()) {
+        for player in ["pw-play", "paplay", "aplay"] {
+            if run(player, &[sound]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

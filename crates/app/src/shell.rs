@@ -2299,11 +2299,13 @@ impl Shell {
     /// Advance the 20-20-20 eye-break timer and return true if the status bar changed.
     pub fn tick_eye_timer(&mut self, now: Instant) -> bool {
         match self.eye_timer.tick(now) {
-            Some(crate::eye_timer::EyeTimerEvent::BreakStarted) => {
+            Some(event @ crate::eye_timer::EyeTimerEvent::BreakStarted) => {
+                crate::eye_timer::play_chime(event);
                 self.set_status("20-20-20 break: look 20 ft away for 20s", false);
                 true
             }
-            Some(crate::eye_timer::EyeTimerEvent::BreakFinished) => {
+            Some(event @ crate::eye_timer::EyeTimerEvent::BreakFinished) => {
+                crate::eye_timer::play_chime(event);
                 self.set_status("20-20-20 break done — next in 20m", false);
                 true
             }
