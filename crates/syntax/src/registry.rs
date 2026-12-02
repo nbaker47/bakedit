@@ -203,7 +203,7 @@ pub(crate) static LANGUAGES: &[Language] = &[
     Language {
         id: "yaml",
         name: "YAML",
-        extensions: &["yaml", "yml", "cff", "bst"],
+        extensions: &["yaml", "yml", "bu", "cff", "bst"],
         file_names: &[
             ".clang-format",
             ".clang-tidy",

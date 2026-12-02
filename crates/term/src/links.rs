@@ -833,7 +833,7 @@ fn is_known_extension(extension: &str) -> bool {
         extension,
         // Rust, config and docs
         "rs" | "toml" | "lock" | "md" | "mdx" | "markdown" | "txt" | "rst" | "adoc" | "org" | "tex" | "bib"
-        | "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "yaml" | "yml" | "xml" | "ini" | "cfg" | "conf"
+        | "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "yaml" | "yml" | "bu" | "xml" | "ini" | "cfg" | "conf"
         | "config" | "properties" | "plist" | "env" | "editorconfig" | "kdl" | "ron" | "cue" | "nix" | "hcl"
         | "tf" | "tfvars"
         // Web
