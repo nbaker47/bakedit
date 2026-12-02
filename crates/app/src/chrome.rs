@@ -159,6 +159,8 @@ pub struct Status {
     pub line_ending: Option<&'static str>,
     pub nav_layer: NavLayerIndicator,
     pub nerd_font: bool,
+    /// Optional 20-20-20 eye-break timer badge, drawn directly to the left of `branch`.
+    pub eye_timer: Option<(String, Style)>,
 }
 
 impl Default for Status {
@@ -178,6 +180,7 @@ impl Default for Status {
             line_ending: None,
             nav_layer: NavLayerIndicator::Off,
             nerd_font: true,
+            eye_timer: None,
         }
     }
 }
@@ -186,6 +189,7 @@ impl Default for Status {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatusBarHits {
     pub mode_pill: Option<Rect>,
+    pub eye_timer: Option<Rect>,
     pub zoom_out: Option<Rect>,
     pub zoom_in: Option<Rect>,
     /// Reserved slice on the left (after the mode pill) for inline agent/usage strips.
@@ -287,6 +291,12 @@ pub fn status_bar_with_inline(
         let truncated = ui::truncate_end(&text, 40);
         right_items.push((truncated, Style::colors(theme.text, bg)));
     }
+    // 20-20-20 eye-break timer sits directly to the left of the git branch indicator.
+    let eye_timer_index = status.eye_timer.as_ref().map(|(text, style)| {
+        let idx = right_items.len();
+        right_items.push((text.clone(), *style));
+        idx
+    });
 
     // Zoom out / in controls at the far right (` − ` ` + ` = 7 cells + 1 right margin).
     let left_end = x;
@@ -315,10 +325,13 @@ pub fn status_bar_with_inline(
     let mut right_start = right_edge;
     if !shown.is_empty() {
         let mut rx = right_edge;
-        for (text, style) in shown {
+        for (offset, (text, style)) in shown.iter().enumerate() {
             let w = ui::width(text) as u16;
             rx = rx.saturating_sub(w);
             canvas.text(rx, y, text, *style, w);
+            if eye_timer_index == Some(start + offset) && w > 0 {
+                hits.eye_timer = Some(Rect::new(rx, y, w, 1));
+            }
             right_start = rx;
             rx = rx.saturating_sub(2);
         }
@@ -605,6 +618,23 @@ mod tests {
         let hits = status_bar(&mut canvas, area, &full_status(), &Theme::builtin());
         assert_eq!(hits.zoom_in, Some(Rect::new(56, 3, 3, 1)));
         assert_eq!(hits.zoom_out, Some(Rect::new(52, 3, 3, 1)));
+    }
+
+    #[test]
+    fn status_bar_draws_eye_timer_left_of_branch() {
+        let theme = Theme::builtin();
+        let mut status = full_status();
+        status.eye_timer = Some(("20/20 19:59".into(), Style::colors(theme.text_muted, theme.status_bar_bg)));
+        let area = Rect::new(0, 0, 120, 1);
+        let mut buf = Buffer::empty(area);
+        let hits = {
+            let mut canvas = Canvas::new(&mut buf, area);
+            status_bar(&mut canvas, area, &status, &theme)
+        };
+        let text = crate::dump::to_text(&buf);
+        assert!(text.contains("20/20 19:59  main ↑1 ↓2"), "eye timer sits directly left of branch: {text:?}");
+        let hit = hits.eye_timer.expect("eye_timer hit rect reported");
+        assert_eq!(hit.width, 11);
     }
 
     #[test]

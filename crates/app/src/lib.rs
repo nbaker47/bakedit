@@ -10,6 +10,7 @@ pub mod dots;
 pub mod dump;
 pub mod editor;
 pub mod external;
+pub mod eye_timer;
 pub mod factory;
 pub mod format;
 pub mod fuzzy;

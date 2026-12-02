@@ -480,6 +480,7 @@ impl App {
             self.waker.deadline(),
             self.session_deadline,
             self.needs_dots_pulse().then_some(self.dots_pulse_deadline),
+            self.shell.eye_timer_deadline(Instant::now()),
             Some(self.config_deadline),
         ]
         .into_iter()
@@ -558,6 +559,9 @@ impl App {
         if self.needs_dots_pulse() && self.dots_pulse_deadline <= now {
             self.dots_pulse_deadline = now + DOTS_PULSE;
             self.shell.dots_pulse = !self.shell.dots_pulse;
+            self.dirty = true;
+        }
+        if self.shell.tick_eye_timer(now) {
             self.dirty = true;
         }
     }

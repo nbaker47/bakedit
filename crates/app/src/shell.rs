@@ -118,6 +118,8 @@ pub struct Shell {
     pub config_dir: PathBuf,
     /// Current terminal font-size zoom offset in points (persisted across restarts).
     pub zoom_offset: i32,
+    /// 20-20-20 eye-break countdown shown to the left of the git branch in the status bar.
+    pub eye_timer: crate::eye_timer::EyeTimer,
     panels: HashMap<PanelId, Box<dyn View>>,
     factory: Box<dyn ItemFactory>,
     source: Box<dyn PickerSource>,
@@ -205,6 +207,7 @@ impl Shell {
             binding_hint: Box::new(|_| None),
             config_dir: crate::settings::config_dir(),
             zoom_offset: 0,
+            eye_timer: crate::eye_timer::EyeTimer::new(Instant::now()),
             panels: HashMap::new(),
             factory,
             source,
@@ -1953,6 +1956,16 @@ impl Shell {
                         self.apply_effects();
                         return true;
                     }
+                    if self.status_hits.eye_timer.is_some_and(inside) {
+                        self.eye_timer.toggle_pause(Instant::now());
+                        let msg = if self.eye_timer.is_paused() {
+                            "20-20-20 timer paused (click to resume, right-click to reset)"
+                        } else {
+                            "20-20-20 timer running"
+                        };
+                        self.set_status(msg, false);
+                        return true;
+                    }
                     if self.status_hits.zoom_out.is_some_and(inside) {
                         self.adjust_font_size("-1");
                         return true;
@@ -1961,6 +1974,11 @@ impl Shell {
                         self.adjust_font_size("+1");
                         return true;
                     }
+                }
+                if event.kind == MouseKind::Press(MouseButton::Right) && self.status_hits.eye_timer.is_some_and(inside) {
+                    self.eye_timer.reset(Instant::now());
+                    self.set_status("20-20-20 timer reset to 20:00", false);
+                    return true;
                 }
                 if event.kind == MouseKind::Press(MouseButton::Right)
                     && (self.status_hits.zoom_out.is_some_and(inside) || self.status_hits.zoom_in.is_some_and(inside))
@@ -2191,6 +2209,11 @@ impl Shell {
             line_ending: item_status.line_ending,
             nav_layer: self.nav_layer,
             nerd_font: self.settings.icons == crate::settings::Icons::Nerd,
+            eye_timer: Some(self.eye_timer.badge(
+                Instant::now(),
+                self.settings.icons == crate::settings::Icons::Nerd,
+                &self.theme,
+            )),
         };
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2266,6 +2289,27 @@ impl Shell {
             None => {}
         }
         cursor
+    }
+
+    /// Next instant when the 20-20-20 eye-break timer display needs a redraw.
+    pub fn eye_timer_deadline(&self, now: Instant) -> Option<Instant> {
+        self.eye_timer.next_deadline(now)
+    }
+
+    /// Advance the 20-20-20 eye-break timer and return true if the status bar changed.
+    pub fn tick_eye_timer(&mut self, now: Instant) -> bool {
+        match self.eye_timer.tick(now) {
+            Some(crate::eye_timer::EyeTimerEvent::BreakStarted) => {
+                self.set_status("20-20-20 break: look 20 ft away for 20s", false);
+                true
+            }
+            Some(crate::eye_timer::EyeTimerEvent::BreakFinished) => {
+                self.set_status("20-20-20 break done — next in 20m", false);
+                true
+            }
+            Some(crate::eye_timer::EyeTimerEvent::Tick) => true,
+            None => false,
+        }
     }
 
     /// Adjust the host terminal's font size via Kitty remote control (`+1`, `-1`, or `0` to reset).
