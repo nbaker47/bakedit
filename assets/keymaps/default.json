@@ -92,7 +92,7 @@
       "left": "editor::MoveLeft",
       "ctrl-f": "editor::MoveRight",
       "right": "editor::MoveRight",
-      "ctrl-l": "editor::ScrollCursorCenter",
+      "ctrl-l": "editor::SelectLine",
       "alt-left": "editor::MoveToPreviousWordStart",
       "alt-right": "editor::MoveToNextWordEnd",
       "cmd-left": ["editor::MoveToBeginningOfLine", { "stop_at_soft_wraps": true, "stop_at_indent": true }],
@@ -291,7 +291,7 @@
     "bindings": {
       "cmd-shift-o": "outline::Toggle",
       "ctrl-g": "go_to_line::Toggle",
-      "ctrl-l": "go_to_line::Toggle"
+      "ctrl-alt-l": "go_to_line::Toggle"
     }
   },
   {

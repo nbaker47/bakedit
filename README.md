@@ -157,7 +157,8 @@ free for your host terminal:
 |---|---|
 | `ctrl-p` | File finder (works from any panel) |
 | `ctrl-shift-p` / `ctrl-alt-p` | Command palette |
-| `ctrl-l` | Go to line number (negative counts from end) |
+| `ctrl-l` | Select line (repeat to extend downward) |
+| `ctrl-alt-l` | Go to line number (negative counts from end) |
 | `ctrl-f` / `ctrl-alt-f` | Find in file / Project search (`herdr` search in Terminal) |
 | `ctrl-alt-h` | Project search & replace |
 | `ctrl-j` / `ctrl-alt-j` | Toggle terminal (`herdr`) / Terminal fullscreen |

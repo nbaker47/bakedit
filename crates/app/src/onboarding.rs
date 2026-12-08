@@ -204,7 +204,8 @@ impl KeymapsGuide {
         lines.push(GuideLine::plain("FILES, SEARCH & COMMANDS", GuideTone::Heading));
         lines.push(GuideLine::pair("ctrl-p", "File finder (fuzzy open, works from any panel)"));
         lines.push(GuideLine::pair("ctrl-shift-p / ctrl-alt-p", "Command palette (run any command)"));
-        lines.push(GuideLine::pair("ctrl-l", "Go to line number (negative counts from end)"));
+        lines.push(GuideLine::pair("ctrl-l", "Select line (repeat to extend downward)"));
+        lines.push(GuideLine::pair("ctrl-alt-l", "Go to line number (negative counts from end)"));
         lines.push(GuideLine::pair("ctrl-alt-f", "Project search across all files (herdr search in Terminal)"));
         lines.push(GuideLine::pair("ctrl-alt-h", "Project search & replace across all files"));
         lines.push(GuideLine::pair("ctrl-f", "Find in current file"));

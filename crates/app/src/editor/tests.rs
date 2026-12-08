@@ -1707,3 +1707,48 @@ fn kitty_placements_crop_the_picture_as_it_scrolls_off_the_top() {
     harness.draw(&mut item, 70, 30);
     assert!(item.kitty_images().is_empty());
 }
+
+#[test]
+fn ctrl_l_selects_lines_and_ctrl_alt_l_opens_go_to_line() {
+    use crate::clipboard::{Clipboard, MemoryBackend};
+    use crate::factory::{AppFactory, AppSource};
+    use crate::keys::KeyRouter;
+    use crate::shell::Shell;
+    use bakedit_core::Key;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = file(&dir, "lines.txt", "first\nsecond\nthird\nfourth\n");
+    let mut shell = Shell::new(
+        Settings { vim_mode: true, breadcrumbs: false, ..Settings::default() },
+        bakedit_core::Theme::builtin(),
+        crate::project::Project::detached(dir.path()),
+        Clipboard::with_backend(Box::new(MemoryBackend::default())),
+        Box::new(AppFactory),
+        Box::new(AppSource::new(dir.path().to_path_buf())),
+    );
+    let (mut router, warnings) = KeyRouter::new(None);
+    assert!(warnings.is_empty());
+    shell.open_file(&path, None, None, false, true);
+
+    let ctrl_l = KeyEvent::new(Key::Char('l'), Mods::CTRL);
+    let ctrl_alt_l = KeyEvent::new(Key::Char('l'), Mods::CTRL | Mods::ALT);
+
+    // 1st ctrl-l selects line 1 ("first\n", cursor moves to line 2 col 1).
+    router.key(&mut shell, &ctrl_l);
+    assert_eq!(shell.pane.active().unwrap().position(), Some((2, 1)));
+    // 2nd ctrl-l extends through line 2 ("first\nsecond\n", cursor at line 3 col 1).
+    router.key(&mut shell, &ctrl_l);
+    assert_eq!(shell.pane.active().unwrap().position(), Some((3, 1)));
+    // 3rd ctrl-l extends through line 3 ("first\nsecond\nthird\n", cursor at line 4 col 1).
+    router.key(&mut shell, &ctrl_l);
+    assert_eq!(shell.pane.active().unwrap().position(), Some((4, 1)));
+    // Copy verifies all three lines were selected together.
+    router.key(&mut shell, &KeyEvent::new(Key::Char('c'), Mods::CTRL));
+    assert_eq!(shell.clipboard.get().map(|c| c.text).as_deref(), Some("first\nsecond\nthird\n"));
+
+    // ctrl-alt-l opens the Go to line modal.
+    router.key(&mut shell, &ctrl_alt_l);
+    let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 80, 12));
+    shell.render(&mut buf);
+    assert!(crate::dump::to_text(&buf).contains("Go to line"));
+}
