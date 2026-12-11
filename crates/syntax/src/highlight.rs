@@ -291,6 +291,14 @@ impl Highlighter {
                         &mut pending,
                         &mut self.collected,
                     );
+                } else if layer.grammar.spec.name == "bash" {
+                    collect_bash_heredoc_injections(
+                        &layer,
+                        &tree,
+                        text,
+                        &mut pending,
+                        &mut self.collected,
+                    );
                 }
                 check_cancelled(cancel)?;
                 pending.truncate(before + MAX_LAYERS.saturating_sub(layer_count));
@@ -716,6 +724,151 @@ fn enclosing_yaml_key<'t>(node: Node, text: &'t str) -> Option<&'t str> {
                 current = current.parent()?;
             }
             _ => return None,
+        }
+    }
+    None
+}
+
+/// Inject embedded languages into Bash heredocs (`python3 - <<'PY'`, `cat <<'JSON'`, etc.).
+///
+/// The language is inferred from (1) a `#!` shebang on the first non-empty line of the
+/// heredoc body, (2) the heredoc delimiter (`<<'PY'`, `<<'YAML'`, `<<'JSON'`, `<<'SQL'`),
+/// or (3) the command receiving the heredoc (`python3`, `node`, `ruby`, `psql`, etc.).
+///
+/// A `none` capture is emitted over the body so Bash's outer `@string` highlight does not
+/// bleed onto uncaptured tokens of the embedded language.
+fn collect_bash_heredoc_injections(
+    layer: &Layer,
+    tree: &Tree,
+    text: &str,
+    pending: &mut Vec<Layer>,
+    collected: &mut Vec<Collected>,
+) {
+    let own = layer.grammar.spec;
+    let none_capture = capture::intern("none");
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "heredoc_redirect" {
+            if let Some((body_range, spec)) = bash_heredoc_injection(node, text) {
+                let ranges = clip_to_parent(vec![body_range], &layer.ranges);
+                if !ranges.is_empty() {
+                    if let Ok(grammar) = grammar::load(spec) {
+                        let child_depth = layer.depth + 1;
+                        if let Some(none_id) = none_capture {
+                            for r in &ranges {
+                                collected.push(Collected {
+                                    start: r.start_byte as u32,
+                                    end: r.end_byte as u32,
+                                    depth: child_depth,
+                                    capture: none_id,
+                                });
+                            }
+                        }
+                        pending.push(Layer {
+                            grammar,
+                            ranges,
+                            depth: child_depth,
+                            parent: Some(own),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+}
+
+/// Determine the body [`Range`] and embedded grammar for a Bash `heredoc_redirect` node.
+fn bash_heredoc_injection(node: Node, text: &str) -> Option<(Range, &'static GrammarSpec)> {
+    let mut body_node = None;
+    let mut start_delim = None;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "heredoc_body" => body_node = Some(child),
+            "heredoc_start" => start_delim = text.get(child.byte_range()),
+            _ => {}
+        }
+    }
+    let body_node = body_node?;
+    let body = text.get(body_node.byte_range())?;
+    if body.trim().is_empty() {
+        return None;
+    }
+    let spec = bash_heredoc_language(node, start_delim, body, text)?;
+    Some((body_node.range(), spec))
+}
+
+/// Infer the embedded grammar of a Bash heredoc from its shebang, delimiter, or command.
+fn bash_heredoc_language(
+    heredoc: Node,
+    start_delim: Option<&str>,
+    body: &str,
+    text: &str,
+) -> Option<&'static GrammarSpec> {
+    // 1. Shebang on the first non-empty line of the heredoc body.
+    if let Some(first_line) = body.lines().map(str::trim).find(|line| !line.is_empty()) {
+        if let Some(interpreter) = language::shebang_interpreter(first_line) {
+            if let Some(spec) = grammar_for_interpreter(&interpreter) {
+                return Some(spec);
+            }
+        }
+    }
+
+    // 2. Heredoc delimiter naming a language (`<<'PY'`, `<<'JSON'`, `<<'YAML'`, `<<'SQL'`).
+    if let Some(delim) = start_delim {
+        let clean = delim.trim().trim_matches(|c| matches!(c, '\'' | '"' | '\\'));
+        if !clean.is_empty() {
+            if let Some(spec) = registry::grammar_by_name(clean) {
+                return Some(spec);
+            }
+        }
+    }
+
+    // 3. Command receiving the heredoc (`python3 - <<'EOF'`, `node <<'EOF'`, `psql <<'EOF'`).
+    let cmd = heredoc_command_name(heredoc, text)?;
+    let base = cmd.rsplit('/').next().unwrap_or(cmd).to_ascii_lowercase();
+    let stem = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let name = if stem.is_empty() {
+        base.as_str()
+    } else {
+        stem.trim_end_matches('-')
+    };
+    if matches!(name, "psql" | "sqlite" | "mysql" | "mariadb" | "duckdb") {
+        return Some(&grammar::SQL);
+    }
+    grammar_for_interpreter(name)
+}
+
+/// Look up a grammar by interpreter name (e.g. `python`, `node`, `bash`, `ruby`).
+fn grammar_for_interpreter(interpreter: &str) -> Option<&'static GrammarSpec> {
+    registry::LANGUAGES
+        .iter()
+        .find(|l| l.interpreters.contains(&interpreter))
+        .and_then(|l| l.grammar)
+}
+
+/// Find the command name (first word) of the `redirected_statement` owning `heredoc`.
+fn heredoc_command_name<'t>(heredoc: Node, text: &'t str) -> Option<&'t str> {
+    let stmt = heredoc.parent()?;
+    if stmt.kind() != "redirected_statement" {
+        return None;
+    }
+    let body = stmt.child_by_field_name("body")?;
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "command_name" {
+            let raw = text.get(node.byte_range())?.trim();
+            return (!raw.is_empty()).then_some(raw);
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
         }
     }
     None
@@ -1707,5 +1860,57 @@ data:
         assert_eq!(cap_at("echo"), Some("function"));
         // Inline Helm expression inside the Bash block keeps Helm highlighting.
         assert_eq!(cap_at("msg"), Some("property"));
+    }
+
+    #[test]
+    fn yaml_bash_heredoc_injects_python_and_other_languages() {
+        let yaml = crate::language_by_id("yaml").unwrap();
+        let text = "\
+steps:
+  - name: resolve
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      python3 - <<'PY'
+      import os
+      import sys
+
+      def write_result(name: str, value: str) -> None:
+          \"\"\"Write a Tekton Task result.\"\"\"
+          with open(f\"/tekton/results/{name}\", \"w\") as fh:
+              fh.write(value)
+
+      if not os.environ.get(\"CLUSTER\"):
+          sys.exit(\"missing cluster\")
+      PY
+      python3 - <<'EOF'
+      return_val = True
+      EOF
+      cat <<'EOF'
+      plain heredoc text
+      EOF
+";
+        let spans = Highlighter::new().highlight(yaml, text, None).unwrap();
+        let cap_at = |needle: &str| {
+            let offset = text.find(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start <= offset && offset < s.end)
+                .map(|s| crate::capture_name(s.capture))
+        };
+        // Bash outer layer
+        assert_eq!(cap_at("#!/usr/bin/env bash"), Some("keyword.directive"));
+        assert_eq!(cap_at("python3"), Some("function"));
+        // Python inside `<<'PY'` (3rd layer: YAML -> Bash -> Python)
+        assert_eq!(cap_at("import os"), Some("keyword"));
+        assert_eq!(cap_at("def write_result"), Some("keyword"));
+        assert_eq!(cap_at("write_result("), Some("function"));
+        assert_eq!(cap_at("with open"), Some("keyword"));
+        assert_eq!(cap_at("if not"), Some("keyword"));
+        assert_ne!(cap_at("os.environ"), Some("string"));
+        // Python detected via `python3` command even with generic `<<'EOF'` delimiter
+        assert_eq!(cap_at("True"), Some("boolean"));
+        // Plain `cat <<'EOF'` stays a Bash string
+        assert_eq!(cap_at("plain heredoc text"), Some("string"));
     }
 }
