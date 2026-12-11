@@ -618,6 +618,29 @@ fn toml() {
 }
 
 #[test]
+fn helm() {
+    check(
+        "helm",
+        &[
+            ("{{- /* A Helm template comment. */ -}}", "comment"),
+            ("{{- «if» .Values.enabled", "keyword"),
+            ("{{- «end» }}", "keyword"),
+            ("«include» \"bakedit.fullname\"", "function"),
+            ("«toYaml» .Values.labels", "function"),
+            ("«nindent» 4", "function"),
+            ("«default» 1", "function"),
+            (".«Values».enabled", "type"),
+            (".Values.«enabled»", "property"),
+            ("\"bakedit.fullname\"", "string"),
+            ("default «1»", "number"),
+            ("apiVersion", "property"),
+            ("Deployment", "string"),
+            ("metadata", "property"),
+        ],
+    );
+}
+
+#[test]
 fn yaml() {
     check(
         "yaml",
@@ -631,7 +654,8 @@ fn yaml() {
             ("\"bakedit\"", "string"),
             ("'second'", "string"),
             ("- «first»", "string"),
-            ("echo hi", "string"),
+            ("«echo» hi", "function"),
+            ("echo «hi»", "string"),
             ("replicas: «3»", "number"),
             ("1.5", "number"),
             ("true", "boolean"),

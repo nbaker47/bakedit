@@ -219,6 +219,18 @@ pub(crate) static LANGUAGES: &[Language] = &[
         ..BASE
     },
     Language {
+        id: "helm",
+        name: "Helm",
+        extensions: &["tpl", "gotmpl", "helm"],
+        aliases: &["gotmpl", "go-template", "helm-template"],
+        line_comment: Some("# "),
+        block_comment: Some(("{{- /* ", " */ -}}")),
+        tab_size: 2,
+        indent_after: "{[:",
+        grammar: Some(&grammar::YAML),
+        ..BASE
+    },
+    Language {
         id: "markdown",
         name: "Markdown",
         extensions: &["md", "markdown", "mdown", "mdwn", "mkd", "mdx", "mdc"],

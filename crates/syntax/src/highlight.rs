@@ -19,20 +19,22 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::ops::{ControlFlow, Range as ByteRange};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tree_sitter::{
-    Node, ParseOptions, ParseState, Parser, QueryCursor, QueryCursorOptions, QueryCursorState,
-    QueryMatch, Range, StreamingIterator, Tree,
+    Node, ParseOptions, ParseState, Parser, Point, QueryCursor, QueryCursorOptions,
+    QueryCursorState, QueryMatch, Range, StreamingIterator, Tree,
 };
 
-use crate::capture::CaptureId;
+use crate::capture::{self, CaptureId};
 use crate::error::SyntaxError;
 use crate::grammar::{
     self, FixedLanguage, Grammar, GrammarSpec, InjectedChildren, LocalRole, Precedence, Predicate,
 };
-use crate::language::Language;
+use crate::helm;
+use crate::language::{self, Language};
 use crate::registry;
 
 /// How deep injections may nest: a Markdown fence holding HTML holding a script is three.
@@ -144,12 +146,12 @@ impl std::fmt::Debug for Highlighter {
 
 /// One capture of one layer, before flattening.
 #[derive(Debug, Clone, Copy)]
-struct Collected {
-    start: u32,
-    end: u32,
+pub(crate) struct Collected {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
     /// The injection depth of the layer it came from.
-    depth: u16,
-    capture: CaptureId,
+    pub(crate) depth: u16,
+    pub(crate) capture: CaptureId,
 }
 
 /// One capture of a highlights or locals pattern, as the query reports it.
@@ -219,7 +221,18 @@ impl Highlighter {
         }
         let grammar = grammar::load(spec)?;
         self.collected.clear();
-        let collected = self.collect_layers(grammar, text, cancel);
+        let collected = if language.id == "helm" {
+            check_cancelled(cancel)?;
+            let (helm_spans, yaml_ranges) = helm::scan(text);
+            self.collected.extend(helm_spans);
+            if yaml_ranges.is_empty() {
+                Ok(())
+            } else {
+                self.collect_layers_from(grammar, yaml_ranges, 1, text, cancel)
+            }
+        } else {
+            self.collect_layers_from(grammar, Vec::new(), 0, text, cancel)
+        };
         let spans = collected.map(|()| flatten(&mut self.collected, text));
         // Keep the buffer for the next file, unless this one was unusually large.
         if self.collected.capacity() > KEEP_COLLECTED {
@@ -228,17 +241,19 @@ impl Highlighter {
         spans
     }
 
-    /// Parse and query every layer, leaving their spans in `self.collected`.
-    fn collect_layers(
+    /// Parse and query every layer starting from `root`, leaving their spans in `self.collected`.
+    fn collect_layers_from(
         &mut self,
         root: &'static Grammar,
+        ranges: Vec<Range>,
+        depth: u16,
         text: &str,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), SyntaxError> {
         let mut pending = vec![Layer {
             grammar: root,
-            ranges: Vec::new(),
-            depth: 0,
+            ranges,
+            depth,
             parent: None,
         }];
         let mut layer_count = 1;
@@ -268,6 +283,15 @@ impl Highlighter {
                     &watchdog,
                     &mut pending,
                 );
+                if layer.grammar.spec.name == "yaml" {
+                    collect_yaml_block_injections(
+                        &layer,
+                        &tree,
+                        text,
+                        &mut pending,
+                        &mut self.collected,
+                    );
+                }
                 check_cancelled(cancel)?;
                 pending.truncate(before + MAX_LAYERS.saturating_sub(layer_count));
                 layer_count += pending.len() - before;
@@ -542,6 +566,159 @@ fn collect_injections(
             });
         }
     }
+}
+
+/// YAML mapping keys whose block-scalar values default to shell (`bash`) when no shebang
+/// or filename extension says otherwise (Tekton, GitHub Actions, GitLab CI, Argo, etc.).
+const YAML_SCRIPT_KEYS: &[&str] = &[
+    "script",
+    "run",
+    "command",
+    "entrypoint",
+    "before_script",
+    "after_script",
+    "pre_script",
+    "post_script",
+    "inline",
+    "shell",
+    "cmd",
+    "bash",
+    "sh",
+];
+
+/// Inject embedded languages into YAML `block_scalar` nodes (`|`, `|-`, `>`, etc.).
+///
+/// The language is inferred from (1) a `#!` shebang on the first non-empty line of the
+/// block, (2) a filename extension on the enclosing YAML mapping key (e.g. `cp-os-lib.sh:`
+/// or `config.json:` in a Kubernetes ConfigMap), or (3) a well-known script key such as
+/// `script:` or `run:`.
+///
+/// The leading `|` / `>` header line is excluded from the injected range so the embedded
+/// parser never sees a stray pipe, and a `none` capture is emitted over the body so YAML's
+/// outer `@string` highlight does not bleed onto uncaptured tokens of the embedded language.
+fn collect_yaml_block_injections(
+    layer: &Layer,
+    tree: &Tree,
+    text: &str,
+    pending: &mut Vec<Layer>,
+    collected: &mut Vec<Collected>,
+) {
+    let own = layer.grammar.spec;
+    let none_capture = capture::intern("none");
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "block_scalar" {
+            if let Some((body_range, spec)) = yaml_block_injection(node, text) {
+                let ranges = clip_to_parent(vec![body_range], &layer.ranges);
+                if !ranges.is_empty() {
+                    if let Ok(grammar) = grammar::load(spec) {
+                        let child_depth = layer.depth + 1;
+                        if let Some(none_id) = none_capture {
+                            for r in &ranges {
+                                collected.push(Collected {
+                                    start: r.start_byte as u32,
+                                    end: r.end_byte as u32,
+                                    depth: child_depth,
+                                    capture: none_id,
+                                });
+                            }
+                        }
+                        pending.push(Layer {
+                            grammar,
+                            ranges,
+                            depth: child_depth,
+                            parent: Some(own),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+}
+
+/// Determine the body [`Range`] (after the `|` / `>` header line) and embedded grammar for
+/// a YAML `block_scalar` node, if it holds embedded code.
+fn yaml_block_injection(node: Node, text: &str) -> Option<(Range, &'static GrammarSpec)> {
+    let raw = text.get(node.byte_range())?;
+    let nl = raw.find('\n')?;
+    let body_start = node.start_byte() + nl + 1;
+    let body_end = node.end_byte();
+    if body_start >= body_end {
+        return None;
+    }
+    let body = text.get(body_start..body_end)?;
+    let spec = yaml_block_language(node, body, text)?;
+    let start_point = Point::new(node.start_position().row + 1, 0);
+    let range = Range {
+        start_byte: body_start,
+        end_byte: body_end,
+        start_point,
+        end_point: node.end_position(),
+    };
+    Some((range, spec))
+}
+
+/// Infer the embedded grammar of a YAML `block_scalar` from its shebang or enclosing key.
+fn yaml_block_language(node: Node, body: &str, text: &str) -> Option<&'static GrammarSpec> {
+    // 1. Shebang on the first non-empty line of the block scalar.
+    if let Some(first_line) = body.lines().map(str::trim).find(|line| !line.is_empty()) {
+        if let Some(interpreter) = language::shebang_interpreter(first_line) {
+            if let Some(lang) = registry::LANGUAGES
+                .iter()
+                .find(|l| l.interpreters.contains(&interpreter.as_str()))
+            {
+                if let Some(spec) = lang.grammar {
+                    return Some(spec);
+                }
+            }
+        }
+    }
+
+    // 2. Enclosing YAML mapping key (direct value or item inside a sequence under the key).
+    let key = enclosing_yaml_key(node, text)?;
+    if key.contains('.') {
+        if let Some(lang) = language::language_for_path(Path::new(key), None) {
+            if let Some(spec) = lang.grammar {
+                return Some(spec);
+            }
+        }
+    }
+    if YAML_SCRIPT_KEYS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(key))
+    {
+        return Some(&grammar::BASH);
+    }
+    None
+}
+
+/// Walk up from a YAML `block_scalar` to the text of its enclosing `block_mapping_pair` key.
+fn enclosing_yaml_key<'t>(node: Node, text: &'t str) -> Option<&'t str> {
+    let mut current = node.parent()?;
+    for _ in 0..4 {
+        match current.kind() {
+            "block_mapping_pair" => {
+                let key_node = current.child_by_field_name("key")?;
+                let raw = text.get(key_node.byte_range())?.trim();
+                let unquoted = raw
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                    .unwrap_or(raw);
+                return (!unquoted.is_empty()).then_some(unquoted);
+            }
+            "block_node" | "block_sequence_item" | "block_sequence" => {
+                current = current.parent()?;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The byte ranges of a content node that belong to the injected document: all of it, or
@@ -1441,5 +1618,94 @@ mod tests {
             &mut collected,
         );
         assert!(collected.len() > 40_000, "{} spans", collected.len());
+    }
+
+    #[test]
+    fn yaml_block_scalars_inject_bash_and_other_embedded_languages() {
+        let yaml = crate::language_by_id("yaml").unwrap();
+        let text = "\
+description: |
+  Plain prose stays a YAML string.
+steps:
+  - name: etcd-prep
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      if [ \"${BACKUP}\" != \"true\" ]; then
+        echo \"done\"
+      fi
+data:
+  check.py: |
+    def ready():
+        return True
+";
+        let spans = Highlighter::new().highlight(yaml, text, None).unwrap();
+        let cap_at = |needle: &str| {
+            let offset = text.find(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start <= offset && offset < s.end)
+                .map(|s| crate::capture_name(s.capture))
+        };
+        // Prose block scalar stays a YAML string.
+        assert_eq!(cap_at("Plain prose"), Some("string"));
+        // Embedded Bash inside `script: |` gets Bash captures.
+        assert_eq!(cap_at("#!/usr/bin/env bash"), Some("keyword.directive"));
+        assert_eq!(cap_at("if ["), Some("keyword"));
+        assert_eq!(cap_at("then"), Some("keyword"));
+        assert_eq!(cap_at("fi"), Some("keyword"));
+        assert_eq!(cap_at("echo"), Some("function"));
+        // Uncaptured Bash flags do not bleed YAML's green `@string`.
+        assert_ne!(cap_at("-euo"), Some("string"));
+        // ConfigMap key with `.py` extension injects Python.
+        assert_eq!(cap_at("def "), Some("keyword"));
+        assert_eq!(cap_at("return "), Some("keyword"));
+    }
+
+    #[test]
+    fn helm_templates_highlight_gotmpl_yaml_and_nested_bash() {
+        let helm = crate::language_by_id("helm").unwrap();
+        let text = "\
+{{- /* Deployment template */ -}}
+{{- if .Values.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include \"chart.fullname\" . }}
+  labels:
+    {{- toYaml .Values.labels | nindent 4 }}
+data:
+  run.sh: |
+    #!/usr/bin/env bash
+    if [ -n \"{{ .Values.msg }}\" ]; then
+      echo \"hello\"
+    fi
+{{- end }}
+";
+        let spans = Highlighter::new().highlight(helm, text, None).unwrap();
+        let cap_at = |needle: &str| {
+            let offset = text.find(needle).unwrap();
+            spans
+                .iter()
+                .find(|s| s.start <= offset && offset < s.end)
+                .map(|s| crate::capture_name(s.capture))
+        };
+        // Go template comment, keywords, functions, and field chains.
+        assert_eq!(cap_at("/* Deployment"), Some("comment"));
+        assert_eq!(cap_at("if .Values"), Some("keyword"));
+        assert_eq!(cap_at("end }}"), Some("keyword"));
+        assert_eq!(cap_at("include"), Some("function"));
+        assert_eq!(cap_at("toYaml"), Some("function"));
+        assert_eq!(cap_at("nindent"), Some("function"));
+        assert_eq!(cap_at("Values.enabled"), Some("type"));
+        assert_eq!(cap_at("enabled"), Some("property"));
+        // Host YAML properties still highlight cleanly across template lines.
+        assert_eq!(cap_at("apiVersion"), Some("property"));
+        assert_eq!(cap_at("metadata"), Some("property"));
+        // 3rd-layer Bash inside a Helm YAML ConfigMap still highlights as Bash.
+        assert_eq!(cap_at("#!/usr/bin/env bash"), Some("keyword.directive"));
+        assert_eq!(cap_at("echo"), Some("function"));
+        // Inline Helm expression inside the Bash block keeps Helm highlighting.
+        assert_eq!(cap_at("msg"), Some("property"));
     }
 }

@@ -45,6 +45,10 @@ pub const SAMPLES: &[Sample] = &[
         text: YAML,
     },
     Sample {
+        language: "helm",
+        text: HELM,
+    },
+    Sample {
         language: "markdown",
         text: MARKDOWN,
     },
@@ -307,6 +311,19 @@ path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+"##;
+
+pub const HELM: &str = r##"{{- /* A Helm template comment. */ -}}
+{{- if .Values.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "bakedit.fullname" . }}
+  labels:
+    {{- toYaml .Values.labels | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount | default 1 }}
+{{- end }}
 "##;
 
 pub const YAML: &str = r##"# A comment.

@@ -174,6 +174,9 @@ pub fn language_by_name(name: &str) -> Option<&'static Language> {
 ///
 /// Returns `None` when nothing matches; [`detect`] turns that into plain text.
 pub fn language_for_path(path: &Path, first_line: Option<&str>) -> Option<&'static Language> {
+    if is_helm_template_path(path) {
+        return language_by_id("helm");
+    }
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -185,6 +188,25 @@ pub fn language_for_path(path: &Path, first_line: Option<&str>) -> Option<&'stat
             let plain = undecorated(name)?;
             by_file_name(&plain).or_else(|| by_extension(&plain))
         })
+}
+
+/// True when `path` is a `.yaml`/`.yml` file inside a Helm `templates/` directory
+/// (for example `charts/app/templates/deployment.yaml` or `templates/jobs/migrate.yml`).
+fn is_helm_template_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+        return false;
+    };
+    if !ext.eq_ignore_ascii_case("yaml") && !ext.eq_ignore_ascii_case("yml") {
+        return false;
+    }
+    path.parent().is_some_and(|parent| {
+        parent.components().any(|component| {
+            component
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("templates"))
+        })
+    })
 }
 
 /// The language of a file, falling back to [`plain_text`] when [`language_for_path`] finds
@@ -354,6 +376,12 @@ mod tests {
             ("Cargo.toml", "toml"),
             ("deploy.yaml", "yaml"),
             ("deploy.yml", "yaml"),
+            ("charts/app/Chart.yaml", "yaml"),
+            ("charts/app/values.yaml", "yaml"),
+            ("charts/app/templates/deployment.yaml", "helm"),
+            ("charts/app/templates/jobs/migrate.yml", "helm"),
+            ("templates/_helpers.tpl", "helm"),
+            ("manifest.yaml.gotmpl", "helm"),
             ("README.md", "markdown"),
             ("notes.markdown", "markdown"),
             ("run.sh", "shell"),
@@ -692,6 +720,7 @@ mod tests {
             "tsx",
             "json",
             "yaml",
+            "helm",
             "markdown",
             "terraform",
             "hcl",

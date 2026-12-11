@@ -43,6 +43,7 @@ mod brackets;
 mod capture;
 mod error;
 mod grammar;
+mod helm;
 mod highlight;
 mod language;
 mod lines;
