@@ -54,6 +54,8 @@ const MAX_FILE_ROWS: usize = 4000;
 const MAX_ROWS: usize = 120_000;
 /// Files longer than this are not coloured.
 const MAX_HIGHLIGHT_LINES: usize = 6000;
+/// On-disk files larger than this fall back to per-hunk snippet highlighting.
+const MAX_FULL_FILE_BYTES: u64 = 512 * 1024;
 const TAB: usize = 4;
 
 type Spans = Vec<(Range<usize>, CaptureId)>;
@@ -206,8 +208,89 @@ fn note_for(file: &FileDiff) -> Option<String> {
     }
 }
 
+/// Highlight the full new (and reconstructed old) file when the on-disk file matches the
+/// diff's new side. This preserves multi-line context across hunks — e.g. a hunk starting
+/// inside a YAML `script: |` block or Bash heredoc still gets full embedded-language
+/// highlighting instead of falling back to unstyled text.
+fn full_file_highlights(
+    highlighter: &mut Highlighter,
+    language: &'static bakedit_syntax::Language,
+    file: &FileDiff,
+    root: Option<&Path>,
+) -> Option<(LineHighlights, Option<LineHighlights>)> {
+    if file.status == DiffStatus::Deleted {
+        return None;
+    }
+    let path = root?.join(&file.path);
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > MAX_FULL_FILE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let new_text = if raw.contains('\r') { raw.replace("\r\n", "\n") } else { raw };
+    let new_lines: Vec<&str> = new_text.split('\n').collect();
+    if new_lines.len() > MAX_HIGHLIGHT_LINES {
+        return None;
+    }
+    // Verify the file on disk matches the diff's new side (e.g. skip for historical commits
+    // where the working tree has moved on).
+    for hunk in &file.hunks {
+        if let Some(line) = hunk
+            .lines
+            .iter()
+            .find(|l| matches!(l.kind, DiffLineKind::Context | DiffLineKind::Added) && l.new_no.is_some())
+        {
+            let idx = line.new_no?.checked_sub(1)? as usize;
+            let expected = line.text.trim_end_matches(['\r', '\n']);
+            if new_lines.get(idx).copied() != Some(expected) {
+                return None;
+            }
+        }
+    }
+    let full_new = highlight_lines(highlighter, language, &new_text)?;
+    let has_removed = file
+        .hunks
+        .iter()
+        .any(|h| h.lines.iter().any(|l| l.kind == DiffLineKind::Removed));
+    let full_old = if has_removed {
+        reconstruct_old_text(&new_lines, &file.hunks)
+            .and_then(|old_text| highlight_lines(highlighter, language, &old_text))
+    } else {
+        None
+    };
+    Some((full_new, full_old))
+}
+
+/// Reconstruct the old side of `file` by applying `hunks` in reverse onto `new_lines`.
+fn reconstruct_old_text(new_lines: &[&str], hunks: &[bakedit_git::Hunk]) -> Option<String> {
+    let mut old_lines: Vec<&str> = Vec::with_capacity(new_lines.len());
+    let mut cursor = 0usize;
+    for hunk in hunks {
+        let start = if hunk.new_lines == 0 {
+            hunk.new_start as usize
+        } else {
+            hunk.new_start.checked_sub(1)? as usize
+        };
+        if start < cursor || start > new_lines.len() {
+            return None;
+        }
+        old_lines.extend_from_slice(&new_lines[cursor..start]);
+        for line in &hunk.lines {
+            if matches!(line.kind, DiffLineKind::Context | DiffLineKind::Removed) {
+                old_lines.push(line.text.trim_end_matches(['\r', '\n']));
+            }
+        }
+        cursor = start + hunk.new_lines as usize;
+        if cursor > new_lines.len() {
+            return None;
+        }
+    }
+    old_lines.extend_from_slice(&new_lines[cursor..]);
+    Some(old_lines.join("\n"))
+}
+
 /// The rows of every file, coloured. Runs on a worker thread.
-fn build(files: Vec<FileDiff>) -> Loaded {
+fn build(files: Vec<FileDiff>, root: Option<&Path>) -> Loaded {
     let mut rows = Vec::new();
     let mut highlighter = Highlighter::new();
     let mut widest = 0u32;
@@ -226,17 +309,26 @@ fn build(files: Vec<FileDiff>) -> Loaded {
         let language = bakedit_syntax::language_for_path(&file.path, None).filter(|language| language.has_grammar());
         let total: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
         let colour = language.filter(|_| total <= MAX_HIGHLIGHT_LINES);
+        let full = colour.and_then(|language| full_file_highlights(&mut highlighter, language, file, root));
         for hunk in &file.hunks {
             let header = format!("@@ -{},{} +{},{} @@ {}", hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines, hunk.header.trim());
             rows.push(DiffRow::Hunk { file: index, header: header.trim_end().to_string() });
             let text_of = |line: &bakedit_git::DiffLine| line.text.trim_end_matches(['\r', '\n']).to_string();
-            // Each hunk is coloured as a snippet: the new side and the old side apart.
+            // Fall back to colouring each hunk as a snippet when full-file context is unavailable.
             let side = |keep: DiffLineKind| -> String {
                 let lines: Vec<String> = hunk.lines.iter().filter(|l| l.kind == DiffLineKind::Context || l.kind == keep).map(text_of).collect();
                 lines.join("\n")
             };
-            let new_lines = colour.and_then(|language| highlight_lines(&mut highlighter, language, &side(DiffLineKind::Added)));
-            let old_lines = colour.and_then(|language| highlight_lines(&mut highlighter, language, &side(DiffLineKind::Removed)));
+            let hunk_new = if full.is_none() {
+                colour.and_then(|language| highlight_lines(&mut highlighter, language, &side(DiffLineKind::Added)))
+            } else {
+                None
+            };
+            let hunk_old = if full.as_ref().and_then(|(_, old)| old.as_ref()).is_none() {
+                colour.and_then(|language| highlight_lines(&mut highlighter, language, &side(DiffLineKind::Removed)))
+            } else {
+                None
+            };
             let (mut new_index, mut old_index) = (0, 0);
             for line in &hunk.lines {
                 widest = widest.max(line.old_no.unwrap_or(0)).max(line.new_no.unwrap_or(0));
@@ -244,15 +336,24 @@ fn build(files: Vec<FileDiff>) -> Loaded {
                     DiffLineKind::Context => {
                         new_index += 1;
                         old_index += 1;
-                        spans_of(&new_lines, new_index - 1)
+                        match (&full, line.new_no) {
+                            (Some((full_new, _)), Some(no)) if no > 0 => full_new.spans_for_line((no - 1) as usize).to_vec(),
+                            _ => spans_of(&hunk_new, new_index - 1),
+                        }
                     }
                     DiffLineKind::Added => {
                         new_index += 1;
-                        spans_of(&new_lines, new_index - 1)
+                        match (&full, line.new_no) {
+                            (Some((full_new, _)), Some(no)) if no > 0 => full_new.spans_for_line((no - 1) as usize).to_vec(),
+                            _ => spans_of(&hunk_new, new_index - 1),
+                        }
                     }
                     DiffLineKind::Removed => {
                         old_index += 1;
-                        spans_of(&old_lines, old_index - 1)
+                        match (&full, line.old_no) {
+                            (Some((_, Some(full_old))), Some(no)) if no > 0 => full_old.spans_for_line((no - 1) as usize).to_vec(),
+                            _ => spans_of(&hunk_old, old_index - 1),
+                        }
                     }
                 };
                 rows.push(DiffRow::Line { file: index, kind: line.kind, old: line.old_no, new: line.new_no, text: text_of(line), spans });
@@ -318,7 +419,7 @@ impl ProjectDiff {
                 crate::project::DiffBase::Branch(ref_name) => repo.diff_against_ref(ref_name),
                 crate::project::DiffBase::Commit { sha, .. } => repo.diff_commit(sha),
             };
-            result.map(build).map_err(|error| error.to_string())
+            result.map(|files| build(files, Some(repo.root()))).map_err(|error| error.to_string())
         }));
     }
 
@@ -1577,5 +1678,64 @@ mod tests {
         assert!(diff.handle_action(&show, &mut harness.cx()));
         assert_eq!(diff.file_under_cursor().map(|f| f.path.as_path()), Some(Path::new("sub/z.txt")));
         assert_eq!(diff.scroll, diff.cursor);
+    }
+
+    #[test]
+    fn mid_script_yaml_hunk_keeps_full_bash_highlighting() {
+        use crate::project::test_support::git;
+        let dir = repo();
+        let path = dir.path().join("task.yaml");
+        let old_yaml = "\
+steps:
+  - name: preflight
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      echo \"line 1\"
+      echo \"line 2\"
+      echo \"line 3\"
+      echo \"line 4\"
+      echo \"line 5\"
+      echo \"old step\"
+";
+        std::fs::write(&path, old_yaml).unwrap();
+        git(dir.path(), &["add", "task.yaml"]);
+        git(dir.path(), &["commit", "-m", "add task"]);
+
+        let new_yaml = "\
+steps:
+  - name: preflight
+    script: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      echo \"line 1\"
+      echo \"line 2\"
+      echo \"line 3\"
+      echo \"line 4\"
+      echo \"line 5\"
+      if [ -n \"${TARGET}\" ]; then
+        echo \"new step\"
+      fi
+";
+        std::fs::write(&path, new_yaml).unwrap();
+        let (_harness, diff) = loaded(dir.path());
+
+        // The hunk starts well below `script: |`, yet both Added and Removed lines must
+        // carry Bash syntax captures rather than falling back to plain white text.
+        let cap_on = |needle: &str| {
+            diff.rows.iter().find_map(|row| match row {
+                DiffRow::Line { text, spans, .. } => {
+                    let col = text.find(needle)?;
+                    spans
+                        .iter()
+                        .find(|(range, _)| range.contains(&col))
+                        .map(|(_, id)| bakedit_syntax::capture_name(*id))
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(cap_on("if ["), Some("keyword"));
+        assert_eq!(cap_on("echo \"new step\""), Some("function"));
+        assert_eq!(cap_on("echo \"old step\""), Some("function"));
     }
 }
