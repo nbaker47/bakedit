@@ -145,8 +145,7 @@ pub fn render_rich_line(
         let color = match level {
             1 => theme.panel_focused_border,
             2 => theme.text_accent,
-            3 => theme.editor_fg,
-            _ => theme.text_muted,
+            _ => theme.editor_fg,
         };
         let mut base = Style::colors(color, bg).bold();
         if level == 1 {
@@ -196,6 +195,91 @@ pub fn render_rich_line(
     }
 
     (parse_inline_rich(line, Style::colors(theme.editor_fg, bg), bg, theme, None), leading_ws)
+}
+
+/// GitHub-style blockquote alert kind (`> [!NOTE]`, `> [!TIP]`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertKind {
+    Note,
+    Tip,
+    Important,
+    Warning,
+    Caution,
+}
+
+impl AlertKind {
+    /// Icon, display title, and accent color matching GitHub's alert callouts.
+    pub fn style_info(self, theme: &Theme) -> (&'static str, &'static str, Rgb) {
+        match self {
+            AlertKind::Note => ("ⓘ", "Note", theme.text_accent),
+            AlertKind::Tip => ("✦", "Tip", theme.created),
+            AlertKind::Important => ("◈", "Important", theme.ansi[5]),
+            AlertKind::Warning => ("▲", "Warning", theme.ansi[3]),
+            AlertKind::Caution => ("⊘", "Caution", theme.deleted),
+        }
+    }
+}
+
+/// Parse a GitHub alert marker (`[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`,
+/// `[!CAUTION]`) from the text after `>` on the first line of a blockquote.
+pub fn parse_alert_marker(after_gt: &str) -> Option<AlertKind> {
+    match after_gt.trim().to_ascii_uppercase().as_str() {
+        "[!NOTE]" => Some(AlertKind::Note),
+        "[!TIP]" => Some(AlertKind::Tip),
+        "[!IMPORTANT]" => Some(AlertKind::Important),
+        "[!WARNING]" => Some(AlertKind::Warning),
+        "[!CAUTION]" => Some(AlertKind::Caution),
+        _ => None,
+    }
+}
+
+/// Render the header row of a GitHub alert callout (e.g. `▎ ✦ Tip`).
+pub fn render_alert_header(kind: AlertKind, bg: Rgb, theme: &Theme) -> RenderedMdRow {
+    let (icon, title, color) = kind.style_info(theme);
+    let st = Style::colors(color, bg).bold();
+    RenderedMdRow {
+        spans: vec![
+            Span { text: "▎ ".to_string(), style: st },
+            Span { text: format!("{icon} {title}"), style: st },
+        ],
+        links: Vec::new(),
+    }
+}
+
+/// Render one blockquote or GitHub-alert body item (which may be blank, a paragraph, or a
+/// nested list item) into wrapped visual rows, each prefixed with the colored `▎ ` bar.
+pub fn render_blockquote_rows(
+    inner: &str,
+    alert: Option<AlertKind>,
+    width: usize,
+    bg: Rgb,
+    theme: &Theme,
+) -> Vec<RenderedMdRow> {
+    let bar_color = alert.map(|a| a.style_info(theme).2).unwrap_or(theme.text_accent);
+    let bar_style = Style::colors(bar_color, bg).bold();
+    if inner.trim().is_empty() {
+        return vec![RenderedMdRow {
+            spans: vec![Span { text: "▎ ".to_string(), style: bar_style }],
+            links: Vec::new(),
+        }];
+    }
+    let inner_width = width.saturating_sub(2).max(1);
+    let (rich, indent) = if alert.is_some() {
+        render_rich_line(inner, bg, theme, inner_width, false)
+    } else {
+        let base = Style::colors(theme.text_muted, bg).italic();
+        (parse_inline_rich(inner.trim_start(), base, bg, theme, None), 0)
+    };
+    let fg = if alert.is_some() { theme.editor_fg } else { theme.text_muted };
+    let mut rows = wrap_rich_spans(&rich, inner_width, indent, bg, fg);
+    for row in &mut rows {
+        row.spans.insert(0, Span { text: "▎ ".to_string(), style: bar_style });
+        for link in &mut row.links {
+            link.start_col += 2;
+            link.end_col += 2;
+        }
+    }
+    rows
 }
 
 /// Render a `<details>` summary header line (`▶ Summary` or `▼ Summary`).

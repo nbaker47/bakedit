@@ -1792,6 +1792,33 @@ fn markdown_multiline_bold_link_renders_cleanly_and_jumps_to_heading() {
 }
 
 #[test]
+fn markdown_github_alerts_and_h4_headers_render_prominently() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.vim_mode = true;
+    harness.settings.breadcrumbs = false;
+    let doc = concat!(
+        "#### 3. Node configuration: `fcos/nodes.yaml`\n\n",
+        "> [!TIP]\n",
+        "> The three terms used:\n",
+        ">\n",
+        "> 1. **Reflash** — running `fcos-node` (the\n",
+        ">    Tinkerbell workflow).\n",
+        ">    - A new join token is issued.\n",
+    );
+    let mut item = EditorItem::page("README.md", doc, Some("Markdown"), &mut harness.cx());
+    let (text, _, _) = harness.draw(&mut item, 80, 30);
+    assert!(text.contains("3. Node configuration: fcos/nodes.yaml"), "{text}");
+    assert!(text.contains("▎ ✦ Tip"), "expected GitHub Tip header:\n{text}");
+    assert!(!text.contains("[!TIP]"), "raw alert marker should be replaced:\n{text}");
+    assert!(text.contains("▎ The three terms used:"), "alert body should have bar:\n{text}");
+    assert!(text.contains("▎ 1. Reflash"), "numbered list inside alert should render:\n{text}");
+    assert!(text.contains("Tinkerbell workflow)."), "wrapped continuation should join cleanly:\n{text}");
+    assert!(!text.contains("the    Tinkerbell"), "extra spaces on blockquote wrap should be collapsed:\n{text}");
+    assert!(text.contains("◦ A new join token"), "nested bullet inside alert should render:\n{text}");
+}
+
+#[test]
 fn ctrl_l_selects_lines_and_ctrl_alt_l_opens_go_to_line() {
     use crate::clipboard::{Clipboard, MemoryBackend};
     use crate::factory::{AppFactory, AppSource};

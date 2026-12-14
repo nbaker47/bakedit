@@ -227,13 +227,15 @@ impl MdView {
         }
 
         // 3. Scan visible non-fence, non-table, non-image lines and group multi-line
-        //    paragraphs / list items / blockquotes into cleanly wrapped Markdown blocks.
+        //    paragraphs / list items / blockquotes / GitHub alerts into cleanly wrapped blocks.
         let mut in_fence = false;
+        let mut active_alert: Option<markdown::AlertKind> = None;
         let mut line = 0usize;
         while line < line_count {
             let text = buffer.line_text(line);
             if markdown::is_fence(&text) {
                 in_fence = !in_fence;
+                active_alert = None;
                 line += 1;
                 continue;
             }
@@ -243,17 +245,83 @@ impl MdView {
                 || table_lines.contains(&line)
                 || crate::mdimage::looks_like_image(&text)
             {
+                active_alert = None;
                 line += 1;
                 continue;
             }
             let trimmed = text.trim();
             if trimmed.is_empty() {
+                active_alert = None;
                 line += 1;
                 continue;
             }
 
+            if let Some(inner) = strip_blockquote_prefix(&text) {
+                if active_alert.is_none() {
+                    if let Some(kind) = markdown::parse_alert_marker(inner) {
+                        active_alert = Some(kind);
+                        let row = markdown::render_alert_header(kind, bg, theme);
+                        self.blocks.insert(line, MdBlock { rows: vec![row], is_summary: false });
+                        line += 1;
+                        continue;
+                    }
+                }
+                if inner.trim().is_empty() {
+                    let rows = markdown::render_blockquote_rows("", active_alert, width as usize, bg, theme);
+                    self.blocks.insert(line, MdBlock { rows, is_summary: false });
+                    line += 1;
+                    continue;
+                }
+                let mut end = line + 1;
+                let inner_trim = inner.trim();
+                let joinable = !markdown::is_hr(inner_trim) && !inner_trim.starts_with('#');
+                if joinable {
+                    while end < line_count {
+                        if self.hidden.contains_key(&end)
+                            || self.blocks.contains_key(&end)
+                            || table_lines.contains(&end)
+                        {
+                            break;
+                        }
+                        let next = buffer.line_text(end);
+                        let Some(next_inner) = strip_blockquote_prefix(&next) else { break };
+                        if next_inner.trim().is_empty()
+                            || markdown::is_block_starter(next_inner)
+                            || markdown::parse_alert_marker(next_inner).is_some()
+                        {
+                            break;
+                        }
+                        end += 1;
+                    }
+                }
+                let joined_inner = if end == line + 1 {
+                    inner.to_string()
+                } else {
+                    let mut buf = inner.to_string();
+                    for cont in (line + 1)..end {
+                        let ct = buffer.line_text(cont);
+                        if let Some(ci) = strip_blockquote_prefix(&ct) {
+                            let piece = ci.trim();
+                            if !piece.is_empty() {
+                                if !buf.ends_with(' ') {
+                                    buf.push(' ');
+                                }
+                                buf.push_str(piece);
+                            }
+                        }
+                        self.hidden.insert(cont, line);
+                    }
+                    buf
+                };
+                let rows = markdown::render_blockquote_rows(&joined_inner, active_alert, width as usize, bg, theme);
+                self.blocks.insert(line, MdBlock { rows, is_summary: false });
+                line = end;
+                continue;
+            }
+
+            active_alert = None;
+
             // Can this line have hard-wrapped continuation lines joined onto it?
-            let is_blockquote = trimmed.starts_with('>');
             let joinable = !markdown::is_hr(trimmed)
                 && !trimmed.starts_with('#')
                 && !is_details_tag(trimmed);
@@ -268,17 +336,6 @@ impl MdView {
                         break;
                     }
                     let next = buffer.line_text(end);
-                    let next_trim = next.trim();
-                    if is_blockquote {
-                        // Only join consecutive blockquote lines that aren't nested starters.
-                        if let Some(after_gt) = next_trim.strip_prefix("> ") {
-                            if !markdown::is_block_starter(after_gt) {
-                                end += 1;
-                                continue;
-                            }
-                        }
-                        break;
-                    }
                     if markdown::is_block_starter(&next) {
                         break;
                     }
@@ -292,11 +349,7 @@ impl MdView {
                 let mut buf = text.into_owned();
                 for cont in (line + 1)..end {
                     let ct = buffer.line_text(cont);
-                    let piece = if is_blockquote {
-                        ct.trim().strip_prefix("> ").unwrap_or(ct.trim())
-                    } else {
-                        ct.trim()
-                    };
+                    let piece = ct.trim();
                     if !piece.is_empty() {
                         if !buf.ends_with(' ') {
                             buf.push(' ');
@@ -347,6 +400,12 @@ pub(super) fn collect_table_lines(buffer: &Buffer, theme: &Theme, max_width: usi
         line += 1;
     }
     out
+}
+
+fn strip_blockquote_prefix(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    let after = trimmed.strip_prefix('>')?;
+    Some(after.strip_prefix(' ').unwrap_or(after))
 }
 
 fn is_details_tag(trimmed: &str) -> bool {
