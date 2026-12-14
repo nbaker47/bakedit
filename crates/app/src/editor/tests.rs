@@ -1853,6 +1853,54 @@ fn markdown_find_highlights_matches_and_expands_collapsed_details() {
 }
 
 #[test]
+fn indentation_folds_show_gutter_chevrons_and_toggle_on_click_and_find() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.breadcrumbs = false;
+    let doc = concat!(
+        "spec:\n",
+        "  containers:\n",
+        "    - name: app\n",
+        "      image: nginx\n",
+        "\n",
+        "metadata:\n",
+        "  name: demo\n",
+    );
+    let mut item = EditorItem::page("deploy.yaml", doc, Some("YAML"), &mut harness.cx());
+    let (initial, _, _) = harness.draw(&mut item, 80, 20);
+    assert!(initial.contains("▾spec:"), "foldable line should show expanded chevron:\n{initial}");
+    assert!(initial.contains("image: nginx"), "{initial}");
+
+    // Click the fold chevron on row 0 (`spec:`).
+    let fold_col = item.geo.fold_col.expect("fold chevron column");
+    let area = Rect::new(0, 0, 80, 20);
+    item.handle_mouse(
+        &MouseEvent {
+            kind: MouseKind::Press(MouseButton::Left),
+            col: fold_col,
+            row: item.geo.text.y,
+            mods: Mods::empty(),
+        },
+        area,
+        &mut harness.cx(),
+    );
+    let (folded, _, _) = harness.draw(&mut item, 80, 20);
+    assert!(folded.contains("▸spec:"), "collapsed line should show right chevron:\n{folded}");
+    assert!(folded.contains("⋯ 3 lines"), "collapsed line should show hidden line count:\n{folded}");
+    assert!(!folded.contains("image: nginx"), "folded body should be hidden:\n{folded}");
+    assert!(folded.contains("metadata:"), "sibling block should stay visible:\n{folded}");
+
+    // Searching for "nginx" auto-unfolds the collapsed block.
+    item.handle_action(&Action::new("buffer_search::Deploy"), &mut harness.cx());
+    for ch in "nginx".chars() {
+        item.handle_key(&KeyEvent::typed(ch), &mut harness.cx());
+    }
+    let (found, _, _) = harness.draw(&mut item, 80, 20);
+    assert!(found.contains("▾spec:"), "find should auto-unfold enclosing block:\n{found}");
+    assert!(found.contains("image: nginx"), "matched line should be visible:\n{found}");
+}
+
+#[test]
 fn ctrl_l_selects_lines_and_ctrl_alt_l_opens_go_to_line() {
     use crate::clipboard::{Clipboard, MemoryBackend};
     use crate::factory::{AppFactory, AppSource};

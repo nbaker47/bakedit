@@ -23,6 +23,13 @@ pub enum GitMark {
     DeletedBelow,
 }
 
+/// Fold chevron shown in the gutter for a foldable line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FoldMark {
+    Expanded,
+    Collapsed,
+}
+
 /// What the gutter shows for a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GutterInfo {
@@ -31,6 +38,8 @@ pub struct GutterInfo {
     /// This row holds the primary cursor.
     pub current: bool,
     pub git: Option<GitMark>,
+    /// Fold chevron (`▾` expanded, `▸` collapsed) drawn at the right edge of the gutter.
+    pub fold: Option<FoldMark>,
 }
 
 /// Columns the gutter needs for a file of `line_count` lines: a git mark column, the widest
@@ -71,6 +80,37 @@ pub fn gutter(canvas: &mut Canvas<'_>, x: u16, y: u16, width: u16, info: GutterI
             canvas.text_right(x + width - 1, y, &number.to_string(), Style::colors(color, bg));
         }
     }
+    if let Some(fold) = info.fold {
+        let (glyph, color) = match fold {
+            FoldMark::Expanded => {
+                let c = if info.current { theme.active_line_number } else { theme.line_number };
+                ("▾", c)
+            }
+            FoldMark::Collapsed => ("▸", theme.text_accent),
+        };
+        canvas.put(x + width - 1, y, glyph, Style::colors(color, bg));
+    }
+}
+
+/// Muted rainbow hue for a 0-based indentation nesting level.
+fn rainbow_indent_hue(level: usize, theme: &Theme) -> Rgb {
+    let palette = [
+        theme.ansi[4], // blue
+        theme.ansi[5], // purple
+        theme.ansi[6], // cyan / teal
+        theme.ansi[2], // green
+        theme.ansi[3], // amber / yellow
+        theme.ansi[1], // coral / red
+    ];
+    palette[level % palette.len()]
+}
+
+/// Muted rainbow foreground for the `│` guide bar and subtle background wash for the indent band.
+fn rainbow_indent_colors(level: usize, active: bool, bg: Rgb, theme: &Theme) -> (Rgb, Rgb) {
+    let hue = rainbow_indent_hue(level, theme);
+    let guide_fg = bg.lerp(hue, if active { 0.72 } else { 0.30 });
+    let band_bg = bg.lerp(hue, if active { 0.09 } else { 0.05 });
+    (guide_fg, band_bg)
 }
 
 /// Everything needed to paint the text of one display row.
@@ -210,8 +250,10 @@ pub fn row(canvas: &mut Canvas<'_>, x: u16, y: u16, width: u16, row: &Row<'_>, o
         // What to draw in the cell(s).
         let is_space = grapheme == " ";
         let in_indent = char_index < indent_chars;
-        let guide_level = if options.show_indent_guides && in_indent && col.is_multiple_of(tab) { Some(col / tab) } else { None };
-        let draw_guide = guide_level.is_some_and(|level| level < row.indent_guides);
+        let band_level = if options.show_indent_guides && in_indent { Some(col / tab) } else { None };
+        let in_band = band_level.is_some_and(|level| level < row.indent_guides);
+        let guide_level = if in_band && col.is_multiple_of(tab) { band_level } else { None };
+        let draw_guide = guide_level.is_some();
         for cell in 0..cells {
             let cell_col = col + cell;
             if cell_col < options.left {
@@ -225,10 +267,15 @@ pub fn row(canvas: &mut Canvas<'_>, x: u16, y: u16, width: u16, row: &Row<'_>, o
                 let (symbol, mut cell_style) = if selected && options.show_whitespace_in_selection {
                     let mark = if is_tab && cell == 0 { "→" } else if is_space { "·" } else { " " };
                     (mark, Style::colors(theme.text_muted.lerp(theme.selection_bg, 0.3), bg))
-                } else if draw_guide && cell == 0 && !is_extra_cursor {
-                    let active = row.active_guide == guide_level;
-                    let color = if active { theme.indent_guide_active } else { theme.indent_guide };
-                    ("│", Style::colors(color, bg))
+                } else if in_band && !selected && !is_extra_cursor {
+                    let level = (cell_col / tab).min(row.indent_guides.saturating_sub(1));
+                    let active = row.active_guide == Some(level);
+                    let (guide_fg, band_bg) = rainbow_indent_colors(level, active, bg, theme);
+                    if draw_guide && cell == 0 {
+                        ("│", Style::colors(guide_fg, band_bg))
+                    } else {
+                        (" ", Style::new().on(band_bg))
+                    }
                 } else {
                     (" ", Style::new().on(bg))
                 };
@@ -259,13 +306,20 @@ pub fn row(canvas: &mut Canvas<'_>, x: u16, y: u16, width: u16, row: &Row<'_>, o
             canvas.put(sx, y, " ", Style::new().on(theme.selection_bg));
         }
     }
-    if options.show_indent_guides && line_len == 0 {
+    if options.show_indent_guides && line_len == 0 && !contains(row.selections, 0) {
         for level in 0..row.indent_guides {
-            let guide_col = level * tab;
-            if guide_col >= options.left && guide_col < right && !contains(row.selections, 0) {
-                let active = row.active_guide == Some(level);
-                let color = if active { theme.indent_guide_active } else { theme.indent_guide };
-                canvas.put(x + (guide_col - options.left) as u16, y, "│", Style::colors(color, line_bg));
+            let active = row.active_guide == Some(level);
+            let (guide_fg, band_bg) = rainbow_indent_colors(level, active, line_bg, theme);
+            for offset in 0..tab {
+                let c = level * tab + offset;
+                if c >= options.left && c < right {
+                    let sx = x + (c - options.left) as u16;
+                    if offset == 0 {
+                        canvas.put(sx, y, "│", Style::colors(guide_fg, band_bg));
+                    } else {
+                        canvas.put(sx, y, " ", Style::new().on(band_bg));
+                    }
+                }
             }
         }
     }
@@ -597,9 +651,9 @@ mod tests {
         let theme = Theme::builtin();
         {
             let mut canvas = Canvas::new(&mut buf, area);
-            gutter(&mut canvas, 0, 0, 5, GutterInfo { number: Some(42), current: true, git: Some(GitMark::Added) }, true, &theme);
-            gutter(&mut canvas, 0, 1, 5, GutterInfo { number: None, current: false, git: None }, true, &theme);
-            gutter(&mut canvas, 0, 2, 5, GutterInfo { number: Some(7), current: false, git: Some(GitMark::DeletedAbove) }, true, &theme);
+            gutter(&mut canvas, 0, 0, 5, GutterInfo { number: Some(42), current: true, git: Some(GitMark::Added), fold: None }, true, &theme);
+            gutter(&mut canvas, 0, 1, 5, GutterInfo { number: None, current: false, git: None, fold: None }, true, &theme);
+            gutter(&mut canvas, 0, 2, 5, GutterInfo { number: Some(7), current: false, git: Some(GitMark::DeletedAbove), fold: None }, true, &theme);
         }
         let text = |y: u16| (0..5).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
         assert_eq!(text(0), "▎ 42 ");

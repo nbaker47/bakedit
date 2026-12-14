@@ -283,7 +283,11 @@
       "ctrl-m": "editor::MoveToEnclosingBracket",
       "cmd-k r": "editor::RevealInFileManager",
       "cmd-k p": "editor::CopyPath",
-      "cmd-k b": "git::Blame"
+      "cmd-k b": "git::Blame",
+      "alt-cmd-[": "editor::Fold",
+      "alt-cmd-]": "editor::UnfoldLines",
+      "cmd-k cmd-0": "editor::FoldAll",
+      "cmd-k cmd-j": "editor::UnfoldAll"
     }
   },
   {

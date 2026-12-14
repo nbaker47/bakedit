@@ -151,6 +151,20 @@ impl EditorItem {
         self.find_focus_editor();
         let in_gutter = col < self.geo.text.x;
 
+        // Clicking a fold chevron (`▾`/`▸`) in the gutter toggles that indentation block.
+        if self.geo.fold_col == Some(col) && event.mods.is_empty() {
+            let last = self.geo.rows.len() - 1;
+            let index = (row.saturating_sub(self.geo.text.y) as usize).min(last);
+            let shown_line = self.geo.rows[index].line;
+            if self.folds.is_foldable(shown_line) {
+                self.folds.toggle(shown_line);
+                let pos = self.editor.buffer().line_to_char(shown_line);
+                self.editor.select_range(pos, pos);
+                self.reveal = Reveal::No;
+                return true;
+            }
+        }
+
         // In nav-mode Markdown, a plain single click on a `<details>` summary toggles it,
         // and a click on a rendered link follows it (anchor jump, browser URL, or local file).
         if self.renders_markdown() && !in_gutter && event.mods.is_empty() {

@@ -33,6 +33,7 @@ mod actions;
 mod blame;
 mod files;
 mod find;
+mod folds;
 mod images;
 mod layout;
 mod marks;
@@ -102,6 +103,8 @@ pub struct EditorItem {
     images: MdImages,
     /// Nav-mode Markdown view: collapsible `<details>`, multi-line blocks, clickable links.
     mdview: mdview::MdView,
+    /// Indentation-based code folding state (gutter chevrons and collapsed blocks).
+    folds: folds::Folds,
     reveal: Reveal,
     wrap_override: Option<bool>,
     numbers_override: Option<bool>,
@@ -209,6 +212,7 @@ impl EditorItem {
             geo: Geometry::default(),
             images: MdImages::new(),
             mdview: mdview::MdView::new(),
+            folds: folds::Folds::new(),
             reveal: Reveal::No,
             wrap_override: None,
             numbers_override: None,

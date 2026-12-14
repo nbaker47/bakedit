@@ -170,6 +170,39 @@ impl EditorItem {
                 self.activate_markdown(cx);
                 true
             }
+            "editor::Fold" => {
+                if let Some(header) = self.folds.fold_at_or_enclosing(self.cursor_line()) {
+                    let pos = self.editor.buffer().line_to_char(header);
+                    self.editor.select_range(pos, pos);
+                    self.reveal = Reveal::Fit;
+                }
+                true
+            }
+            "editor::UnfoldLines" => {
+                self.folds.unfold_at_or_containing(self.cursor_line());
+                true
+            }
+            "editor::ToggleFold" => {
+                if let Some(header) = self.folds.toggle_at_or_enclosing(self.cursor_line()) {
+                    let pos = self.editor.buffer().line_to_char(header);
+                    self.editor.select_range(pos, pos);
+                    self.reveal = Reveal::Fit;
+                }
+                true
+            }
+            "editor::FoldAll" => {
+                self.folds.fold_all();
+                let anchor = self.folds.anchor_for(self.cursor_line());
+                let pos = self.editor.buffer().line_to_char(anchor);
+                self.editor.select_range(pos, pos);
+                self.reveal = Reveal::Fit;
+                true
+            }
+            "editor::UnfoldAll" => {
+                self.folds.unfold_all();
+                self.reveal = Reveal::Fit;
+                true
+            }
             "vim::NormalBefore" => {
                 self.back_to_nav();
                 true

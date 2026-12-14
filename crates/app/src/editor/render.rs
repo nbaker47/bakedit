@@ -258,6 +258,7 @@ impl EditorItem {
         let map_width = if self.minimap_shown(settings, free) { (free / 8).clamp(8, 16) } else { 0 };
         let text_width = free - map_width;
         self.geo.gutter = Rect::new(body.x, body.y, gutter_width + blame_width, body.height);
+        self.geo.fold_col = (gutter_width > 0).then_some(body.x + gutter_width - 1);
         self.geo.text = Rect::new(body.x + gutter_width + blame_width, body.y, text_width, body.height);
         self.geo.minimap = Rect::new(body.x + gutter_width + blame_width + text_width, body.y, map_width, body.height);
         self.geo.scrollbar = Rect::new(body.right() - scrollbar, body.y, scrollbar, body.height);
@@ -282,14 +283,14 @@ impl EditorItem {
         self.images.set_layout(text_width, body.height, cell, crate::items::image::kitty_graphics_supported(), theme.editor_bg);
         self.images.refresh(renders_markdown, self.editor.buffer(), base_dir.as_deref());
         self.images.poll();
+        self.folds.refresh(self.editor.buffer(), tab);
         self.mdview.refresh(renders_markdown, self.editor.buffer(), text_width, theme);
-        // Auto-expand any collapsed `<details>` containing the active find match so it is visible.
-        if renders_markdown {
-            if let Some(am) = self.active_match() {
-                let match_line = self.editor.buffer().char_to_line(am.start);
-                if self.mdview.expand_containing(match_line) {
-                    self.mdview.refresh(renders_markdown, self.editor.buffer(), text_width, theme);
-                }
+        // Auto-expand any collapsed fold or `<details>` containing the active find match.
+        if let Some(am) = self.active_match() {
+            let match_line = self.editor.buffer().char_to_line(am.start);
+            self.folds.unfold_containing(match_line);
+            if renders_markdown && self.mdview.expand_containing(match_line) {
+                self.mdview.refresh(renders_markdown, self.editor.buffer(), text_width, theme);
             }
         }
         let mut unwrapped_lines = self.images.lines();
@@ -383,7 +384,7 @@ impl EditorItem {
                     fence_lang_cur = crate::markdown::fence_lang(&text).map(|s| s.to_ascii_lowercase());
                 }
             }
-            if render_md && (self.mdview.is_hidden(line) || self.images.is_hidden(line)) {
+            if self.folds.is_hidden(line) || (render_md && (self.mdview.is_hidden(line) || self.images.is_hidden(line))) {
                 scroll = Scroll { line: line + 1, row: 0 };
                 continue;
             }
@@ -501,7 +502,8 @@ impl EditorItem {
                 } else {
                     None
                 };
-                paint::gutter(canvas, body.x, y, gutter_width, GutterInfo { number, current, git }, numbers, theme);
+                let fold = if row_index == 0 { self.folds.mark(line) } else { None };
+                paint::gutter(canvas, body.x, y, gutter_width, GutterInfo { number, current, git, fold }, numbers, theme);
                 if blame_width > 0 {
                     let bx = body.x + gutter_width;
                     let bbg = if current { theme.active_line_bg } else { theme.gutter_bg };
@@ -562,7 +564,7 @@ impl EditorItem {
                             if y >= body.bottom() {
                                 break;
                             }
-                            paint::gutter(canvas, body.x, y, gutter_width, GutterInfo { number: None, current: false, git: None }, numbers, theme);
+                            paint::gutter(canvas, body.x, y, gutter_width, GutterInfo { number: None, current: false, git: None, fold: None }, numbers, theme);
                             if blame_width > 0 {
                                 let bx = body.x + gutter_width;
                                 canvas.fill(Rect::new(bx, y, blame_width, 1), theme.gutter_bg);
@@ -624,7 +626,32 @@ impl EditorItem {
                     row.active_guide = active_level;
                     paint::row(canvas, self.geo.text.x, y, text_width, &row, &options, theme);
                 }
-                if line == cursor_line && row_index == 0 && settings.inline_blame && blame_width == 0 && line_selections.is_empty() {
+                if row_index == 0 {
+                    if let Some(hidden_count) = self.folds.folded_count(line) {
+                        let badge = if hidden_count == 1 {
+                            " ⋯ 1 line ".to_string()
+                        } else {
+                            format!(" ⋯ {hidden_count} lines ")
+                        };
+                        let mut line_cols = 0usize;
+                        for ch in text.chars() {
+                            if ch == '\t' {
+                                line_cols += tab - (line_cols % tab);
+                            } else {
+                                let mut buf = [0u8; 4];
+                                line_cols += ui::width(ch.encode_utf8(&mut buf)).max(1);
+                            }
+                        }
+                        let start_col = line_cols.saturating_sub(self.left) + 1;
+                        if start_col + 4 < text_width as usize {
+                            let avail = (text_width as usize - start_col) as u16;
+                            let pill_bg = theme.elevated_surface.lerp(row_bg, 0.25);
+                            let st = Style::colors(theme.text_accent, pill_bg);
+                            canvas.text_truncated(self.geo.text.x + start_col as u16, y, &badge, st, avail);
+                        }
+                    }
+                }
+                if line == cursor_line && row_index == 0 && settings.inline_blame && blame_width == 0 && line_selections.is_empty() && self.folds.folded_count(line).is_none() {
                     let dirty_line = matches!(git, Some(crate::paint::GitMark::Added | crate::paint::GitMark::Modified));
                     let inline_text = if dirty_line {
                         Some("You, Uncommitted".to_string())
