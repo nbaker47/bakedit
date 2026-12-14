@@ -1819,6 +1819,40 @@ fn markdown_github_alerts_and_h4_headers_render_prominently() {
 }
 
 #[test]
+fn markdown_find_highlights_matches_and_expands_collapsed_details() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.vim_mode = true;
+    harness.settings.breadcrumbs = false;
+    let doc = concat!(
+        "# Rollout\n\n",
+        "<details>\n",
+        "<summary>Details</summary>\n\n",
+        "Plans promote automatically\n",
+        "after they merge into main.\n\n",
+        "</details>\n",
+    );
+    let mut item = EditorItem::page("rollout.md", doc, Some("Markdown"), &mut harness.cx());
+    let (before, _, _) = harness.draw(&mut item, 80, 30);
+    assert!(!before.contains("after they merge"), "collapsed initially:\n{before}");
+
+    // Open find bar and search for "after they merge".
+    item.handle_action(&Action::new("buffer_search::Deploy"), &mut harness.cx());
+    for ch in "after they merge".chars() {
+        item.handle_key(&KeyEvent::typed(ch), &mut harness.cx());
+    }
+    let (after, _, buf) = harness.draw(&mut item, 80, 30);
+    assert!(after.contains("▼ Details"), "details should auto-expand for active match:\n{after}");
+    assert!(after.contains("after they merge"), "match text should now be visible:\n{after}");
+    let active_bg = crate::ui::color(harness.theme.search_match_bg.lerp(harness.theme.text_accent, 0.45));
+    let highlighted_cells = (0..buf.area.height)
+        .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+        .filter(|&(x, y)| buf[(x, y)].bg == active_bg)
+        .count();
+    assert!(highlighted_cells >= "after they merge".len(), "expected match cells highlighted, got {highlighted_cells}:\n{after}");
+}
+
+#[test]
 fn ctrl_l_selects_lines_and_ctrl_alt_l_opens_go_to_line() {
     use crate::clipboard::{Clipboard, MemoryBackend};
     use crate::factory::{AppFactory, AppSource};

@@ -857,6 +857,60 @@ pub fn draw_table_row(
     }
 }
 
+/// Find search-match display-column ranges per visual row of a rendered Markdown block.
+/// Joining wrapped rows with a single space allows matches that span a soft wrap (e.g.
+/// `"after they\nmerge"`) to highlight cleanly across both rows.
+pub fn find_rendered_matches(
+    rows: &[RenderedMdRow],
+    search: &bakedit_text::Search,
+) -> Vec<Vec<std::ops::Range<usize>>> {
+    let mut joined = String::new();
+    let mut char_map: Vec<Option<(usize, usize, usize)>> = Vec::new();
+    for (row_idx, row) in rows.iter().enumerate() {
+        if row_idx > 0 {
+            joined.push(' ');
+            char_map.push(None);
+        }
+        let mut col = 0usize;
+        let mut seen_non_space = row_idx == 0;
+        for span in &row.spans {
+            for ch in span.text.chars() {
+                let w = char_display_width(ch);
+                if !seen_non_space {
+                    if ch == ' ' || ch == '▎' {
+                        col += w;
+                        continue;
+                    }
+                    seen_non_space = true;
+                }
+                joined.push(ch);
+                char_map.push(Some((row_idx, col, col + w)));
+                col += w;
+            }
+        }
+    }
+    let mut per_row: Vec<Vec<std::ops::Range<usize>>> = vec![Vec::new(); rows.len()];
+    if joined.is_empty() {
+        return per_row;
+    }
+    let buf = Buffer::from_str(&joined);
+    for m in search.find_all(buf.rope(), 0..buf.len_chars()) {
+        for idx in m.start..m.end {
+            if let Some(Some((r, c0, c1))) = char_map.get(idx).copied() {
+                let list = &mut per_row[r];
+                if let Some(last) = list.last_mut() {
+                    if last.end == c0 {
+                        last.end = c1;
+                        continue;
+                    }
+                }
+                list.push(c0..c1);
+            }
+        }
+    }
+    per_row
+}
+
 pub fn draw_spans(canvas: &mut Canvas<'_>, x: u16, y: u16, width: u16, left: usize, spans: &[Span], bg: Rgb) {
     draw_spans_with_bg(canvas, x, y, width, left, spans, bg, bg);
 }
@@ -874,10 +928,28 @@ pub fn draw_spans_with_bg(
     default_bg: Rgb,
     row_bg: Rgb,
 ) {
+    draw_spans_with_highlights(canvas, x, y, width, left, spans, default_bg, row_bg, &[], row_bg);
+}
+
+/// Draw `spans` on `row_bg`, painting any cell whose display column falls inside
+/// `highlights` with `highlight_bg`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_spans_with_highlights(
+    canvas: &mut Canvas<'_>,
+    x: u16,
+    y: u16,
+    width: u16,
+    left: usize,
+    spans: &[Span],
+    default_bg: Rgb,
+    row_bg: Rgb,
+    highlights: &[std::ops::Range<usize>],
+    highlight_bg: Rgb,
+) {
     let right = left + width as usize;
     let mut col = 0usize;
     for span in spans {
-        let style = if span.style.bg == Some(default_bg) && row_bg != default_bg {
+        let base_style = if span.style.bg == Some(default_bg) && row_bg != default_bg {
             let mut s = span.style;
             s.bg = Some(row_bg);
             s
@@ -896,11 +968,17 @@ pub fn draw_spans_with_bg(
                 if cell_col < left || cell_col >= right {
                     continue;
                 }
+                let highlighted = highlights.iter().any(|r| r.contains(&cell_col));
+                let mut style = base_style;
+                if highlighted {
+                    style.bg = Some(highlight_bg);
+                }
                 if c == 0 && col >= left && col + cells <= right {
                     let shown = if ch == '\t' { " " } else { s };
                     canvas.put(x + (cell_col - left) as u16, y, shown, style);
                 } else {
-                    canvas.put(x + (cell_col - left) as u16, y, " ", Style::new().on(row_bg));
+                    let fill_bg = if highlighted { highlight_bg } else { row_bg };
+                    canvas.put(x + (cell_col - left) as u16, y, " ", Style::new().on(fill_bg));
                 }
             }
             col += cells;

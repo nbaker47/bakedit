@@ -534,6 +534,15 @@ impl EditorItem {
         (bar.matches[at] == selection).then_some(selection)
     }
 
+    /// Compiled search currently active in the find bar (when it has at least one match).
+    pub(super) fn active_search(&self) -> Option<&Search> {
+        let bar = self.find.as_ref()?;
+        if bar.matches_for.is_none() || bar.matches.is_empty() {
+            return None;
+        }
+        bar.search.as_ref()
+    }
+
     // ---- drawing -----------------------------------------------------------------------
 
     /// Draw the bar in `area` (`find_rows` rows). Returns the cursor when the bar has the keys.

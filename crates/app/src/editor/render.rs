@@ -283,6 +283,15 @@ impl EditorItem {
         self.images.refresh(renders_markdown, self.editor.buffer(), base_dir.as_deref());
         self.images.poll();
         self.mdview.refresh(renders_markdown, self.editor.buffer(), text_width, theme);
+        // Auto-expand any collapsed `<details>` containing the active find match so it is visible.
+        if renders_markdown {
+            if let Some(am) = self.active_match() {
+                let match_line = self.editor.buffer().char_to_line(am.start);
+                if self.mdview.expand_containing(match_line) {
+                    self.mdview.refresh(renders_markdown, self.editor.buffer(), text_width, theme);
+                }
+            }
+        }
         let mut unwrapped_lines = self.images.lines();
         unwrapped_lines.extend(self.mdview.managed_lines());
         unwrapped_lines.sort_unstable();
@@ -305,12 +314,17 @@ impl EditorItem {
 
         // ---- what is the same for every row ----------------------------------------
         let cursor_line = self.cursor_line();
+        let cursor_anchor = if renders_markdown { self.mdview.anchor_for(cursor_line) } else { cursor_line };
         let primary = self.editor.selections().primary_index();
         let selections: Vec<Range<usize>> = self.editor.selections().iter().filter(|s| !s.is_empty()).map(|s| s.range()).collect();
         let extra_cursors: Vec<usize> =
             self.editor.selections().iter().enumerate().filter(|(index, s)| *index != primary && s.is_empty()).map(|(_, s)| s.head).collect();
         let pair = self.editor.matching_bracket(self.cursor());
         let active_match = self.active_match();
+        let active_match_anchor = active_match.as_ref().map(|m| {
+            let l = self.editor.buffer().char_to_line(m.start);
+            if renders_markdown { self.mdview.anchor_for(l) } else { l }
+        });
         let active_guide = if settings.indent_guides { self.active_guide(tab, rows) } else { None };
         let options = PaintOptions {
             tab_size: tab,
@@ -374,6 +388,15 @@ impl EditorItem {
                 continue;
             }
             let md_block = if render_md { self.mdview.block(line).cloned() } else { None };
+            let md_highlights: Vec<Vec<Range<usize>>> = match (&md_block, self.active_search()) {
+                (Some(block), Some(search)) => crate::markdown::find_rendered_matches(&block.rows, search),
+                _ => Vec::new(),
+            };
+            let md_highlight_bg = if active_match_anchor == Some(line) {
+                theme.search_match_bg.lerp(theme.text_accent, 0.45)
+            } else {
+                theme.search_match_bg
+            };
             let image_block = if render_md && md_block.is_none() { self.images.block(line) } else { None };
             if image_block.is_some() {
                 self.images.ensure(line, cx.project);
@@ -466,7 +489,7 @@ impl EditorItem {
             let active = active_match.as_ref().filter(|m| m.start >= line_start && m.start <= line_end).map(|m| m.start - line_start..m.end - line_start);
             let guides = if settings.indent_guides { self.guide_level(line, tab) } else { 0 };
             let active_level = active_guide.as_ref().filter(|(_, lines)| lines.contains(&line)).map(|(level, _)| *level);
-            let current = line == cursor_line && current_line_on;
+            let current = (line == cursor_line || line == cursor_anchor) && current_line_on;
             let git = self.git.mark(line, line_count);
 
             for (row_index, range) in ranges.iter().enumerate().skip(if line == self.scroll.line { scroll.row } else { 0 }) {
@@ -569,7 +592,8 @@ impl EditorItem {
                 } else if let Some(block) = &md_block {
                     canvas.fill(Rect::new(self.geo.text.x, y, text_width, 1), row_bg);
                     if let Some(drow) = block.rows.get(row_index) {
-                        crate::markdown::draw_spans_with_bg(
+                        let hl = md_highlights.get(row_index).map(Vec::as_slice).unwrap_or(&[]);
+                        crate::markdown::draw_spans_with_highlights(
                             canvas,
                             self.geo.text.x,
                             y,
@@ -578,6 +602,8 @@ impl EditorItem {
                             &drow.spans,
                             self.mdview.bg(),
                             row_bg,
+                            hl,
+                            md_highlight_bg,
                         );
                     }
                 } else if use_md && row_index == 0 && line_selections.is_empty() && matches.is_empty() {
