@@ -126,9 +126,12 @@ struct Layout {
 }
 
 pub(super) struct MdImages {
-    /// The text version and mode the lines were found for.
-    scanned: Option<(u64, bool)>,
+    /// The text version, mode, graphics flag and background the lines were found for.
+    scanned: Option<(u64, bool, bool, Rgb)>,
     lines: BTreeMap<usize, ImageLine>,
+    /// Continuation lines of a Kitty-rendered Mermaid fence, mapped to the anchor line
+    /// (`open + 1`) that holds the rendered diagram.
+    hidden: HashMap<usize, usize>,
     entries: HashMap<u64, Entry>,
     layout: Layout,
     /// Kitty graphics (a PNG the terminal draws), not half-block cells.
@@ -145,6 +148,7 @@ impl MdImages {
         MdImages {
             scanned: None,
             lines: BTreeMap::new(),
+            hidden: HashMap::new(),
             entries: HashMap::new(),
             layout: Layout { text_width: 0, view_rows: 0, cell: (10.0, 20.0) },
             kitty: false,
@@ -154,35 +158,63 @@ impl MdImages {
         }
     }
 
-    /// Whether any image line is on show.
+    /// Whether any image line or hidden diagram continuation line is on show.
     pub fn any(&self) -> bool {
-        !self.lines.is_empty()
+        !self.lines.is_empty() || !self.hidden.is_empty()
     }
 
-    /// The image lines, in order: the lines the engine must not wrap.
+    /// True if `line` is a continuation line hidden behind a Kitty-rendered Mermaid diagram.
+    pub fn is_hidden(&self, line: usize) -> bool {
+        self.hidden.contains_key(&line)
+    }
+
+    /// For a hidden Mermaid continuation line, return the anchor line that owns the image;
+    /// otherwise return `line` unchanged.
+    pub fn anchor_for(&self, line: usize) -> usize {
+        self.hidden.get(&line).copied().unwrap_or(line)
+    }
+
+    /// The image lines (and hidden diagram lines), in order: lines the engine must not wrap.
     pub fn lines(&self) -> Vec<usize> {
-        self.lines.keys().copied().collect()
+        let mut all: Vec<usize> = self.lines.keys().chain(self.hidden.keys()).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 
-    /// Look for image lines again if the text or the mode changed. `enabled` is false in edit
-    /// mode and outside Markdown: no line is an image then. `base_dir` is the folder relative
-    /// paths start from.
+    /// Look for image lines (and, when Kitty graphics are active, Mermaid fenced blocks)
+    /// again if the text, mode, graphics flag or theme background changed. `enabled` is
+    /// false in edit mode and outside Markdown: no line is an image then. `base_dir` is the
+    /// folder relative paths start from. Call `set_layout` first so `kitty` and `bg` are set.
     pub fn refresh(&mut self, enabled: bool, buffer: &Buffer, base_dir: Option<&Path>) {
-        let stamp = (buffer.version(), enabled);
+        let stamp = (buffer.version(), enabled, self.kitty, self.bg);
         if self.scanned == Some(stamp) {
             return;
         }
         self.scanned = Some(stamp);
         self.lines.clear();
+        self.hidden.clear();
         self.placements.clear();
         if !enabled || buffer.len_lines() > MAX_SCAN_LINES {
             return;
         }
         let mut in_fence = false;
-        for line in 0..buffer.len_lines() {
+        let mut mermaid_open: Option<usize> = None;
+        let line_count = buffer.len_lines();
+        for line in 0..line_count {
             let text = buffer.line_text(line);
             if crate::markdown::is_fence(&text) {
-                in_fence = !in_fence;
+                if in_fence {
+                    if let Some(open) = mermaid_open.take() {
+                        self.register_mermaid(buffer, open, line);
+                    }
+                    in_fence = false;
+                } else {
+                    in_fence = true;
+                    let is_mermaid = crate::markdown::fence_lang(&text)
+                        .is_some_and(|l| l.eq_ignore_ascii_case("mermaid"));
+                    mermaid_open = if self.kitty && is_mermaid { Some(line) } else { None };
+                }
                 continue;
             }
             if in_fence || !mdimage::looks_like_image(&text) {
@@ -192,9 +224,37 @@ impl MdImages {
                 self.lines.insert(line, ImageLine { key: image.key(), image });
             }
         }
+        if let Some(open) = mermaid_open.take() {
+            self.register_mermaid(buffer, open, line_count);
+        }
         // Pictures no line shows any more are forgotten.
         let keys: Vec<u64> = self.lines.values().map(|l| l.key).collect();
         self.entries.retain(|key, _| keys.contains(key));
+    }
+
+    fn register_mermaid(&mut self, buffer: &Buffer, open: usize, close: usize) {
+        if close <= open + 1 {
+            return;
+        }
+        let mut source = String::new();
+        for l in (open + 1)..close {
+            if l > open + 1 {
+                source.push('\n');
+            }
+            source.push_str(&buffer.line_text(l));
+        }
+        if source.trim().is_empty() {
+            return;
+        }
+        let anchor = open + 1;
+        let image = ImageRef {
+            alt: "mermaid".to_string(),
+            src: mdimage::ImageSrc::Mermaid { source: Arc::from(source), bg: self.bg },
+        };
+        self.lines.insert(anchor, ImageLine { key: image.key(), image });
+        for h in (anchor + 1)..close {
+            self.hidden.insert(h, anchor);
+        }
     }
 
     /// Tell the images how much room there is. Call before asking for rows.
@@ -204,8 +264,12 @@ impl MdImages {
         self.bg = bg;
     }
 
-    /// How many screen rows `line` takes if it is an image line.
+    /// How many screen rows `line` takes if it is an image line (or `0` for hidden Mermaid
+    /// continuation lines).
     pub fn rows(&self, line: usize) -> Option<usize> {
+        if self.hidden.contains_key(&line) {
+            return Some(0);
+        }
         self.block(line).map(|block| block.rows as usize)
     }
 

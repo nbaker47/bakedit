@@ -105,10 +105,18 @@ impl EditorItem {
         for _ in 0..n {
             if pos.row + 1 < self.rows_in(pos.line) {
                 pos.row += 1;
-            } else if pos.line < last {
-                pos = Scroll { line: pos.line + 1, row: 0 };
             } else {
-                break;
+                let mut found = None;
+                for next in (pos.line + 1)..=last {
+                    if self.rows_in(next) > 0 {
+                        found = Some(next);
+                        break;
+                    }
+                }
+                match found {
+                    Some(next) => pos = Scroll { line: next, row: 0 },
+                    None => break,
+                }
             }
         }
         pos
@@ -123,11 +131,19 @@ impl EditorItem {
         for _ in 0..n {
             if pos.row > 0 {
                 pos.row -= 1;
-            } else if pos.line > 0 {
-                let line = pos.line - 1;
-                pos = Scroll { line, row: self.rows_in(line) - 1 };
             } else {
-                break;
+                let mut found = None;
+                for prev in (0..pos.line).rev() {
+                    let r = self.rows_in(prev);
+                    if r > 0 {
+                        found = Some((prev, r - 1));
+                        break;
+                    }
+                }
+                match found {
+                    Some((line, row)) => pos = Scroll { line, row },
+                    None => break,
+                }
             }
         }
         pos
@@ -146,7 +162,11 @@ impl EditorItem {
     /// Where the cursor is as a scroll position: its line and soft-wrap row.
     pub(super) fn cursor_row(&self) -> Scroll {
         let position = self.editor.display_position(self.cursor());
-        Scroll { line: position.line, row: position.row }
+        if self.images.is_hidden(position.line) {
+            Scroll { line: self.images.anchor_for(position.line), row: 0 }
+        } else {
+            Scroll { line: position.line, row: position.row }
+        }
     }
 
     /// Scroll as the last move asked (see [`Reveal`]).

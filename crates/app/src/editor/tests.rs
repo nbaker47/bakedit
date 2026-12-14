@@ -1709,6 +1709,32 @@ fn kitty_placements_crop_the_picture_as_it_scrolls_off_the_top() {
 }
 
 #[test]
+fn kitty_mermaid_block_renders_as_inline_image_and_collapses_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.vim_mode = true;
+    harness.settings.breadcrumbs = false;
+    let doc = "# Arch\n\n```mermaid\nflowchart TD\n    subgraph s1[\"Group\"]\n        A[Start] --> B[End]\n    end\n```\n\nafter\n";
+    let mut item = EditorItem::page("arch.md", doc, Some("Markdown"), &mut harness.cx());
+    item.images.force_kitty = true;
+    let (text, _, _) = settle_images(&mut item, &mut harness, 80, 40);
+    let images = item.kitty_images();
+    assert_eq!(images.len(), 1, "expected 1 Kitty image for mermaid block:\n{text}");
+    assert!(item.rows_in(3) >= 4, "anchor line holds the rendered diagram: {}", item.rows_in(3));
+    assert_eq!(item.rows_in(4), 0, "continuation lines are collapsed in nav mode");
+    assert_eq!(item.rows_in(5), 0);
+    assert_eq!(item.rows_in(6), 0);
+    assert!(text.contains("after"), "text below diagram should be visible:\n{text}");
+    assert!(!text.contains("A[Start]"), "raw mermaid source should not leak in nav mode:\n{text}");
+
+    // Switching to edit mode reveals the raw mermaid source and clears the Kitty image.
+    item.handle_action(&Action::new("bakedit::ToggleMode"), &mut harness.cx());
+    let (edit_text, _, _) = harness.draw(&mut item, 80, 40);
+    assert!(item.kitty_images().is_empty());
+    assert!(edit_text.contains("A[Start]"), "raw source visible in edit mode:\n{edit_text}");
+}
+
+#[test]
 fn ctrl_l_selects_lines_and_ctrl_alt_l_opens_go_to_line() {
     use crate::clipboard::{Clipboard, MemoryBackend};
     use crate::factory::{AppFactory, AppSource};

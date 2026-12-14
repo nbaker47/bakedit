@@ -7,11 +7,99 @@
 //! syntax-highlighted source inside the code fence.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, OnceLock};
 
 use bakedit_core::{Rgb, Theme};
+use image::RgbaImage;
 
 use crate::markdown::Span;
 use crate::ui::{self, Canvas, Style};
+
+/// Scale factor when rasterizing Mermaid SVGs so diagrams look crisp on HiDPI displays.
+const MERMAID_RASTER_SCALE: f32 = 2.0;
+/// Cap rasterized dimensions so huge diagrams cannot exhaust memory.
+const MERMAID_MAX_RASTER_SIDE: f32 = 4096.0;
+
+fn system_font_db() -> Arc<resvg::usvg::fontdb::Database> {
+    static FONT_DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    FONT_DB
+        .get_or_init(|| {
+            let mut db = resvg::usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        })
+        .clone()
+}
+
+/// Build a GitHub-style `mermaid-rs-renderer` theme matched to the editor background `bg`.
+fn mermaid_svg_theme(bg: Rgb) -> mermaid_rs_renderer::Theme {
+    let hex_bg = format!("#{:02x}{:02x}{:02x}", bg.r, bg.g, bg.b);
+    let is_dark = (u32::from(bg.r) * 299 + u32::from(bg.g) * 587 + u32::from(bg.b) * 114) < 128_000;
+    if is_dark {
+        let mut t = mermaid_rs_renderer::Theme::dark();
+        t.background = hex_bg;
+        t.primary_color = "#21262d".to_string();
+        t.primary_border_color = "#8b949e".to_string();
+        t.primary_text_color = "#e6edf3".to_string();
+        t.secondary_color = "#30363d".to_string();
+        t.tertiary_color = "#161b22".to_string();
+        t.line_color = "#8b949e".to_string();
+        t.edge_label_background = "#30363d".to_string();
+        t.cluster_background = "#3b3e45".to_string();
+        t.cluster_border = "#6e7681".to_string();
+        t.sequence_actor_fill = "#21262d".to_string();
+        t.sequence_actor_border = "#8b949e".to_string();
+        t.sequence_actor_line = "#8b949e".to_string();
+        t
+    } else {
+        let mut t = mermaid_rs_renderer::Theme::modern();
+        t.background = hex_bg;
+        t
+    }
+}
+
+/// Render a Mermaid diagram into an RGBA image using the pure-Rust `mermaid-rs-renderer`
+/// SVG engine and `resvg`. Slow on the first call while system fonts are indexed; call off
+/// the UI thread.
+pub fn render_image(source: &str, bg: Rgb) -> Result<RgbaImage, String> {
+    if source.trim().is_empty() {
+        return Err("empty mermaid diagram".to_string());
+    }
+    let svg_theme = mermaid_svg_theme(bg);
+    let options = mermaid_rs_renderer::RenderOptions {
+        theme: svg_theme,
+        layout: mermaid_rs_renderer::LayoutConfig::default(),
+    };
+    let svg = mermaid_rs_renderer::render_with_options(source, options)
+        .map_err(|e| format!("mermaid render failed: {e}"))?;
+
+    let opt = resvg::usvg::Options {
+        font_family: "Helvetica Neue".to_string(),
+        fontdb: system_font_db(),
+        ..Default::default()
+    };
+    let tree = resvg::usvg::Tree::from_str(&svg, &opt)
+        .map_err(|e| format!("mermaid SVG parse failed: {e}"))?;
+    let size = tree.size();
+    let max_dim = size.width().max(size.height()).max(1.0);
+    let scale = MERMAID_RASTER_SCALE.min(MERMAID_MAX_RASTER_SIDE / max_dim);
+    let width = (size.width() * scale).ceil().max(1.0) as u32;
+    let height = (size.height() * scale).ceil().max(1.0) as u32;
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| "failed to allocate pixmap for mermaid diagram".to_string())?;
+    pixmap.fill(resvg::tiny_skia::Color::from_rgba8(bg.r, bg.g, bg.b, 255));
+    let mut pixmap_mut = pixmap.as_mut();
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap_mut,
+    );
+    // Because the pixmap was filled with opaque `bg`, every pixel has alpha 255 and
+    // premultiplied RGBA equals straight RGBA.
+    RgbaImage::from_raw(width, height, pixmap.take())
+        .ok_or_else(|| "failed to build RGBA image for mermaid diagram".to_string())
+}
 
 /// A rendered Mermaid diagram: one `Vec<Span>` per output row.
 #[derive(Debug, Clone)]
@@ -1033,5 +1121,31 @@ mod tests {
         let diag = render(&src, 80, theme.editor_bg, &theme).expect("should render UTF-8 flowchart");
         let text = plain_lines(&diag).join("\n");
         assert!(text.contains("Start — Init"), "missing UTF-8 label:\n{text}");
+    }
+
+    #[test]
+    fn renders_subgraph_flowchart_to_rgba_image() {
+        let src = r#"flowchart TD
+    subgraph s1["1. fcos/nodes.yaml (push to main)"]
+        A["fcos/nodes.yaml"] --> B["EventListener<br/>fcos-node-labels-el"]
+        B --> C["fcos-nodes-reconcile<br/>(check-plans.sh + diff)"]
+        C --> D["fcos-node-label<br/>(sync node labels)"]
+        C -->|"uniform CP digest change"| E["cp-os-bump<br/>(serial)"]
+    end
+    subgraph s2["2. Manual Tekton Triggers"]
+        OP["Operator"] --> F["cp-os-flash"]
+        OP --> G["fcos-node"]
+        OP --> H["fcos-nodes"]
+    end
+"#;
+        let bg = Theme::builtin().editor_bg;
+        let img = render_image(src, bg).expect("pure-Rust mermaid render should succeed");
+        assert!(img.width() >= 200 && img.height() >= 150, "unexpected size: {}x{}", img.width(), img.height());
+        // Verify the image actually drew non-background pixels (nodes, borders, text).
+        let non_bg = img.pixels().filter(|p| p.0[0] != bg.r || p.0[1] != bg.g || p.0[2] != bg.b).count();
+        assert!(non_bg > 1000, "diagram appears blank ({non_bg} non-bg pixels)");
+        if let Ok(path) = std::env::var("BAKEDIT_MERMAID_TEST_PNG") {
+            img.save(path).expect("save preview png");
+        }
     }
 }

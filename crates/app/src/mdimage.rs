@@ -40,6 +40,8 @@ pub enum ImageSrc {
     Path(PathBuf),
     /// A web address; shown as text, never downloaded.
     Remote(String),
+    /// A fenced Mermaid diagram rendered to pixels off the UI thread.
+    Mermaid { source: Arc<str>, bg: Rgb },
 }
 
 /// One image found in the text.
@@ -72,6 +74,11 @@ impl ImageRef {
                 2u8.hash(&mut hasher);
                 url.hash(&mut hasher);
             }
+            ImageSrc::Mermaid { source, bg } => {
+                3u8.hash(&mut hasher);
+                source.hash(&mut hasher);
+                (bg.r, bg.g, bg.b).hash(&mut hasher);
+            }
         }
         hasher.finish()
     }
@@ -85,6 +92,7 @@ impl ImageRef {
             ImageSrc::Path(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             ImageSrc::Remote(url) => url.clone(),
             ImageSrc::Data(_) => "embedded image".to_string(),
+            ImageSrc::Mermaid { .. } => "mermaid diagram".to_string(),
         }
     }
 }
@@ -206,6 +214,7 @@ pub fn load(src: &ImageSrc) -> Result<RgbaImage, String> {
             std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?
         }
         ImageSrc::Remote(_) => return Err("remote images are not downloaded".to_string()),
+        ImageSrc::Mermaid { source, bg } => return crate::mermaid::render_image(source, *bg),
     };
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err("the image is too big".to_string());

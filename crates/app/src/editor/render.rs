@@ -279,8 +279,8 @@ impl EditorItem {
         let base_dir = self.file_path().and_then(|path| path.parent()).map(|path| path.to_path_buf());
         let renders_markdown = self.renders_markdown();
         self.images.begin_frame();
-        self.images.refresh(renders_markdown, self.editor.buffer(), base_dir.as_deref());
         self.images.set_layout(text_width, body.height, cell, crate::items::image::kitty_graphics_supported(), theme.editor_bg);
+        self.images.refresh(renders_markdown, self.editor.buffer(), base_dir.as_deref());
         self.images.poll();
         let image_lines = self.images.lines();
         if self.editor.settings().unwrapped_lines != image_lines {
@@ -365,7 +365,19 @@ impl EditorItem {
                     fence_lang_cur = crate::markdown::fence_lang(&text).map(|s| s.to_ascii_lowercase());
                 }
             }
-            let in_mermaid = render_md && was_in_fence && !fence_line && fence_lang_cur.as_deref() == Some("mermaid");
+            if render_md && self.images.is_hidden(line) {
+                scroll = Scroll { line: line + 1, row: 0 };
+                continue;
+            }
+            let image_block = if render_md { self.images.block(line) } else { None };
+            if image_block.is_some() {
+                self.images.ensure(line, cx.project);
+            }
+            let in_mermaid = render_md
+                && image_block.is_none()
+                && was_in_fence
+                && !fence_line
+                && fence_lang_cur.as_deref() == Some("mermaid");
             if in_mermaid {
                 let valid = cached_mermaid.as_ref().is_some_and(|(o, c, _)| line > *o && line < *c);
                 if !valid {
@@ -397,16 +409,14 @@ impl EditorItem {
             let line_start = buffer.line_to_char(line);
             let line_len = buffer.line_len(line);
             let line_end = line_start + line_len;
-            let image_block = if render_md { self.images.block(line) } else { None };
-            if image_block.is_some() {
-                self.images.ensure(line, cx.project);
-            }
             let mut image_first_y: Option<u16> = None;
             let mut image_first_row = 0usize;
             let mut image_rows_shown = 0u16;
             let ranges: Vec<Range<usize>> = if let Some(block) = &image_block {
                 // One empty row per screen row the picture takes; the picture is drawn over them.
                 vec![0..0; block.rows as usize]
+            } else if in_mermaid && cached_mermaid.is_some() {
+                vec![0..0]
             } else if wrap.is_some() {
                 self.editor.line_rows(line)
             } else {
