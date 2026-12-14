@@ -36,6 +36,7 @@ mod find;
 mod images;
 mod layout;
 mod marks;
+mod mdview;
 mod mouse;
 mod render;
 mod shift;
@@ -99,6 +100,8 @@ pub struct EditorItem {
     geo: Geometry,
     /// Markdown images shown in nav mode (see `images.rs`).
     images: MdImages,
+    /// Nav-mode Markdown view: collapsible `<details>`, multi-line blocks, clickable links.
+    mdview: mdview::MdView,
     reveal: Reveal,
     wrap_override: Option<bool>,
     numbers_override: Option<bool>,
@@ -205,6 +208,7 @@ impl EditorItem {
             left: 0,
             geo: Geometry::default(),
             images: MdImages::new(),
+            mdview: mdview::MdView::new(),
             reveal: Reveal::No,
             wrap_override: None,
             numbers_override: None,

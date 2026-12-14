@@ -5,7 +5,10 @@
 //! dividers, inline code, bold, italic, strikethrough, and `[label](url)` links into
 //! styled runs while leaving fenced code-block interiors untouched for tree-sitter.
 
+use std::collections::HashMap;
+
 use bakedit_core::{Rgb, Theme};
+use bakedit_text::Buffer;
 
 use crate::ui::{self, Canvas, Style};
 
@@ -14,6 +17,29 @@ use crate::ui::{self, Canvas, Style};
 pub struct Span {
     pub text: String,
     pub style: Style,
+}
+
+/// One styled run that may also carry a link target (`#anchor`, URL, or file path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichSpan {
+    pub text: String,
+    pub style: Style,
+    pub link: Option<String>,
+}
+
+/// A clickable link region on a single rendered row (display column range `start_col..end_col`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSpan {
+    pub start_col: usize,
+    pub end_col: usize,
+    pub target: String,
+}
+
+/// One visual row of rendered Markdown, with its styled spans and clickable link hitboxes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedMdRow {
+    pub spans: Vec<Span>,
+    pub links: Vec<LinkSpan>,
 }
 
 /// Column alignment parsed from a GFM table delimiter row.
@@ -74,42 +100,59 @@ pub fn fence_lang(line: &str) -> Option<&str> {
 /// Render a single Markdown line (outside a code fence, or a fence delimiter itself) into
 /// styled runs.
 pub fn render_line(line: &str, bg: Rgb, theme: &Theme, width: usize, is_closing_fence: bool) -> Vec<Span> {
+    let (rich, _) = render_rich_line(line, bg, theme, width, is_closing_fence);
+    rich_to_spans(&rich)
+}
+
+/// Render a Markdown line (or joined multi-line paragraph/list item) into rich spans with
+/// link targets and a hanging indent (in display columns) for wrapped continuation rows.
+pub fn render_rich_line(
+    line: &str,
+    bg: Rgb,
+    theme: &Theme,
+    width: usize,
+    is_closing_fence: bool,
+) -> (Vec<RichSpan>, usize) {
+    let plain = |text: String, style: Style| RichSpan { text, style, link: None };
     let trimmed = line.trim();
     if is_fence(line) {
         let rule_style = Style::colors(theme.border, bg);
         if is_closing_fence {
-            return vec![Span { text: "─".repeat(width.min(48).max(8)), style: rule_style }];
+            return (vec![plain("─".repeat(width.min(48).max(8)), rule_style)], 0);
         }
         if let Some(lang) = fence_lang(line) {
             let lead = "── ";
             let tail_len = width.min(48).saturating_sub(lead.len() + lang.len() + 1).max(4);
-            return vec![
-                Span { text: lead.to_string(), style: rule_style },
-                Span { text: lang.to_string(), style: Style::colors(theme.text_muted, bg).italic() },
-                Span { text: format!(" {}", "─".repeat(tail_len)), style: rule_style },
-            ];
+            return (
+                vec![
+                    plain(lead.to_string(), rule_style),
+                    plain(lang.to_string(), Style::colors(theme.text_muted, bg).italic()),
+                    plain(format!(" {}", "─".repeat(tail_len)), rule_style),
+                ],
+                0,
+            );
         }
-        return vec![Span { text: "─".repeat(width.min(48).max(8)), style: rule_style }];
+        return (vec![plain("─".repeat(width.min(48).max(8)), rule_style)], 0);
     }
 
     // Horizontal rule: ---, ***, ___ (3+ chars, optional spaces).
     if is_hr(trimmed) {
-        return vec![Span { text: "─".repeat(width.max(4)), style: Style::colors(theme.border, bg) }];
+        return (vec![plain("─".repeat(width.max(4)), Style::colors(theme.border, bg))], 0);
     }
 
     // ATX Headings: # .. ######
     if let Some((level, rest)) = strip_heading(line) {
         let color = match level {
             1 => theme.panel_focused_border,
-            2 => theme.ansi[4],
-            3 => theme.ansi[5],
-            _ => theme.text_accent,
+            2 => theme.text_accent,
+            3 => theme.editor_fg,
+            _ => theme.text_muted,
         };
         let mut base = Style::colors(color, bg).bold();
         if level == 1 {
             base = base.underline();
         }
-        return parse_inline(rest, base, bg, theme);
+        return (parse_inline_rich(rest, base, bg, theme, None), 0);
     }
 
     // Blockquote: > ...
@@ -118,39 +161,327 @@ pub fn render_line(line: &str, bg: Rgb, theme: &Theme, width: usize, is_closing_
     if let Some(rest) = after_ws.strip_prefix("> ").or_else(|| if after_ws == ">" { Some("") } else { None }) {
         let mut out = Vec::new();
         if leading_ws > 0 {
-            out.push(Span { text: line[..leading_ws].to_string(), style: Style::colors(theme.editor_fg, bg) });
+            out.push(plain(line[..leading_ws].to_string(), Style::colors(theme.editor_fg, bg)));
         }
-        out.push(Span { text: "▎ ".to_string(), style: Style::colors(theme.text_accent, bg).bold() });
+        out.push(plain("▎ ".to_string(), Style::colors(theme.text_accent, bg).bold()));
         let base = Style::colors(theme.text_muted, bg).italic();
-        out.extend(parse_inline(rest, base, bg, theme));
-        return out;
+        out.extend(parse_inline_rich(rest, base, bg, theme, None));
+        return (out, leading_ws + 2);
     }
 
     // Task list & unordered bullet list: - [ ] / - [x] / - / * / +
-    if let Some((prefix_text, prefix_color, rest)) = strip_list_marker(after_ws, theme) {
+    if let Some((prefix_text, prefix_color, rest)) = strip_list_marker(after_ws, leading_ws, theme) {
         let mut out = Vec::new();
         if leading_ws > 0 {
-            out.push(Span { text: line[..leading_ws].to_string(), style: Style::colors(theme.editor_fg, bg) });
+            out.push(plain(line[..leading_ws].to_string(), Style::colors(theme.editor_fg, bg)));
         }
-        out.push(Span { text: prefix_text.to_string(), style: Style::colors(prefix_color, bg).bold() });
+        out.push(plain(prefix_text.to_string(), Style::colors(prefix_color, bg).bold()));
         let base = Style::colors(theme.editor_fg, bg);
-        out.extend(parse_inline(rest, base, bg, theme));
-        return out;
+        out.extend(parse_inline_rich(rest, base, bg, theme, None));
+        return (out, leading_ws + 2);
     }
 
     // Ordered list: "1. foo"
     if let Some((num_marker, rest)) = strip_ordered_marker(after_ws) {
         let mut out = Vec::new();
         if leading_ws > 0 {
-            out.push(Span { text: line[..leading_ws].to_string(), style: Style::colors(theme.editor_fg, bg) });
+            out.push(plain(line[..leading_ws].to_string(), Style::colors(theme.editor_fg, bg)));
         }
-        out.push(Span { text: format!("{num_marker} "), style: Style::colors(theme.text_accent, bg).bold() });
+        let marker = format!("{num_marker} ");
+        let indent = leading_ws + marker.len();
+        out.push(plain(marker, Style::colors(theme.text_accent, bg).bold()));
         let base = Style::colors(theme.editor_fg, bg);
-        out.extend(parse_inline(rest, base, bg, theme));
-        return out;
+        out.extend(parse_inline_rich(rest, base, bg, theme, None));
+        return (out, indent);
     }
 
-    parse_inline(line, Style::colors(theme.editor_fg, bg), bg, theme)
+    (parse_inline_rich(line, Style::colors(theme.editor_fg, bg), bg, theme, None), leading_ws)
+}
+
+/// Render a `<details>` summary header line (`▶ Summary` or `▼ Summary`).
+pub fn render_summary_line(
+    summary: &str,
+    expanded: bool,
+    hidden_lines: usize,
+    bg: Rgb,
+    theme: &Theme,
+) -> (Vec<RichSpan>, usize) {
+    let icon = if expanded { "▼ " } else { "▶ " };
+    let mut out = vec![RichSpan {
+        text: icon.to_string(),
+        style: Style::colors(theme.text_accent, bg).bold(),
+        link: None,
+    }];
+    let base = Style::colors(theme.editor_fg, bg).bold();
+    out.extend(parse_inline_rich(summary, base, bg, theme, None));
+    if !expanded && hidden_lines > 0 {
+        let label = if hidden_lines == 1 {
+            "  (1 line)".to_string()
+        } else {
+            format!("  ({hidden_lines} lines)")
+        };
+        out.push(RichSpan {
+            text: label,
+            style: Style::colors(theme.text_muted, bg).italic(),
+            link: None,
+        });
+    }
+    (out, 2)
+}
+
+/// True if `line` starts a standalone Markdown block (blank, heading, HR, fence, blockquote,
+/// list item, table row, image, or `<details>`/`</details>`/`<summary>` tag) and therefore
+/// must NOT be joined onto a preceding paragraph or list item.
+pub fn is_block_starter(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || is_fence(line)
+        || is_hr(trimmed)
+        || strip_heading(line).is_some()
+        || trimmed.starts_with('>')
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || strip_ordered_marker(trimmed).is_some()
+        || crate::mdimage::looks_like_image(line)
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("<details")
+        || lower.starts_with("</details")
+        || lower.starts_with("<summary")
+        || lower.starts_with("</summary")
+    {
+        return true;
+    }
+    if trimmed.starts_with('|') && has_unescaped_pipe(trimmed) {
+        return true;
+    }
+    false
+}
+
+/// Compute the GitHub-style `#anchor` slug for a Markdown heading's text (the part after `# `).
+pub fn github_heading_slug(heading_text: &str) -> String {
+    let plain = strip_inline_markup(heading_text);
+    let mut slug = String::with_capacity(plain.len());
+    for ch in plain.trim().chars() {
+        for lc in ch.to_lowercase() {
+            if lc == ' ' {
+                slug.push('-');
+            } else if lc.is_alphanumeric() || lc == '-' || lc == '_' {
+                slug.push(lc);
+            }
+        }
+    }
+    slug
+}
+
+/// Find the 0-based line number of the Markdown heading in `buffer` matching a GitHub
+/// `#anchor` fragment (e.g. `"#1-image-changes"` or `"1-image-changes"`).
+pub fn find_heading_line(buffer: &Buffer, anchor: &str) -> Option<usize> {
+    let want = anchor.trim().trim_start_matches('#').to_ascii_lowercase();
+    if want.is_empty() {
+        return None;
+    }
+    let mut in_fence = false;
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for line in 0..buffer.len_lines() {
+        let text = buffer.line_text(line);
+        if is_fence(&text) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((_, rest)) = strip_heading(&text) {
+            let base = github_heading_slug(rest);
+            let n = counts.entry(base.clone()).or_insert(0);
+            let candidate = if *n == 0 { base } else { format!("{base}-{n}") };
+            *n += 1;
+            if candidate == want {
+                return Some(line);
+            }
+        }
+    }
+    None
+}
+
+fn strip_inline_markup(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1].is_ascii_punctuation() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let delim = &text[i..i + ticks];
+            if let Some(rel_end) = text[i + ticks..].find(delim) {
+                out.push_str(&text[i + ticks..i + ticks + rel_end]);
+                i += ticks + rel_end + ticks;
+                continue;
+            }
+        }
+        if bytes[i] == b'[' {
+            if let Some((label, _, end)) = parse_md_link(text, i) {
+                out.push_str(&strip_inline_markup(label));
+                i = end;
+                continue;
+            }
+        }
+        if bytes[i] == b'<' {
+            if let Some(rel_gt) = text[i + 1..].find('>') {
+                let inside = &text[i + 1..i + 1 + rel_gt];
+                if !inside.is_empty() && !inside.starts_with(' ') && (inside.starts_with('/') || inside.as_bytes()[0].is_ascii_alphabetic()) {
+                    i += rel_gt + 2;
+                    continue;
+                }
+            }
+        }
+        if i + 1 < len && matches!(&text[i..i + 2], "**" | "__" | "~~") {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'*' {
+            i += 1;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn rich_to_spans(rich: &[RichSpan]) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::with_capacity(rich.len());
+    for r in rich {
+        if let Some(last) = out.last_mut() {
+            if last.style == r.style {
+                last.text.push_str(&r.text);
+                continue;
+            }
+        }
+        out.push(Span { text: r.text.clone(), style: r.style });
+    }
+    out
+}
+
+/// Word-wrap `rich` spans into visual rows of at most `max_width` display columns,
+/// prefixing wrapped continuation rows with `hanging_indent` spaces and computing exact
+/// display-column link hitboxes per row.
+pub fn wrap_rich_spans(
+    rich: &[RichSpan],
+    max_width: usize,
+    hanging_indent: usize,
+    bg: Rgb,
+    fg: Rgb,
+) -> Vec<RenderedMdRow> {
+    let max_width = max_width.max(1);
+    let indent = hanging_indent.min(max_width.saturating_sub(4));
+    let mut chars: Vec<(char, Style, Option<String>, usize)> = Vec::new();
+    for span in rich {
+        for ch in span.text.chars() {
+            chars.push((ch, span.style, span.link.clone(), char_display_width(ch)));
+        }
+    }
+    if chars.is_empty() {
+        return vec![RenderedMdRow { spans: Vec::new(), links: Vec::new() }];
+    }
+
+    let mut rows = Vec::new();
+    let mut start = 0usize;
+    let indent_style = Style::colors(fg, bg);
+    while start < chars.len() {
+        let is_cont = !rows.is_empty();
+        if is_cont {
+            while start < chars.len() && chars[start].0 == ' ' {
+                start += 1;
+            }
+            if start >= chars.len() {
+                break;
+            }
+        }
+        let avail = if is_cont { max_width.saturating_sub(indent).max(1) } else { max_width };
+        let mut end = start;
+        let mut col = 0usize;
+        let mut last_space: Option<usize> = None;
+        while end < chars.len() {
+            let (ch, _, _, w) = chars[end];
+            if col + w > avail {
+                break;
+            }
+            if ch == ' ' {
+                last_space = Some(end);
+            }
+            col += w;
+            end += 1;
+        }
+        if end == start {
+            end += 1;
+        } else if end < chars.len() {
+            if let Some(sp) = last_space {
+                if sp > start {
+                    end = sp;
+                }
+            }
+        }
+        let mut slice_end = end;
+        while slice_end > start && chars[slice_end - 1].0 == ' ' {
+            slice_end -= 1;
+        }
+
+        let mut spans: Vec<Span> = Vec::new();
+        let mut links: Vec<LinkSpan> = Vec::new();
+        let mut cur_col = 0usize;
+        if is_cont && indent > 0 {
+            spans.push(Span { text: " ".repeat(indent), style: indent_style });
+            cur_col = indent;
+        }
+        for (ch, style, link, w) in &chars[start..slice_end] {
+            if let Some(last) = spans.last_mut() {
+                if last.style == *style {
+                    last.text.push(*ch);
+                } else {
+                    spans.push(Span { text: ch.to_string(), style: *style });
+                }
+            } else {
+                spans.push(Span { text: ch.to_string(), style: *style });
+            }
+            if let Some(target) = link {
+                if let Some(last_link) = links.last_mut() {
+                    if last_link.target == *target && last_link.end_col == cur_col {
+                        last_link.end_col = cur_col + *w;
+                    } else {
+                        links.push(LinkSpan {
+                            start_col: cur_col,
+                            end_col: cur_col + *w,
+                            target: target.clone(),
+                        });
+                    }
+                } else {
+                    links.push(LinkSpan {
+                        start_col: cur_col,
+                        end_col: cur_col + *w,
+                        target: target.clone(),
+                    });
+                }
+            }
+            cur_col += *w;
+        }
+        rows.push(RenderedMdRow { spans, links });
+        start = end;
+    }
+    if rows.is_empty() {
+        rows.push(RenderedMdRow { spans: Vec::new(), links: Vec::new() });
+    }
+    rows
 }
 
 /// Draw a rendered Markdown line into `canvas` at `(x, y)` within `width` columns,
@@ -442,10 +773,33 @@ pub fn draw_table_row(
     }
 }
 
-fn draw_spans(canvas: &mut Canvas<'_>, x: u16, y: u16, width: u16, left: usize, spans: &[Span], bg: Rgb) {
+pub fn draw_spans(canvas: &mut Canvas<'_>, x: u16, y: u16, width: u16, left: usize, spans: &[Span], bg: Rgb) {
+    draw_spans_with_bg(canvas, x, y, width, left, spans, bg, bg);
+}
+
+/// Draw `spans` on `row_bg`, remapping any span whose background equals `default_bg` to
+/// `row_bg` so cached spans highlight cleanly on the active line while keeping inline-code
+/// pill backgrounds intact.
+pub fn draw_spans_with_bg(
+    canvas: &mut Canvas<'_>,
+    x: u16,
+    y: u16,
+    width: u16,
+    left: usize,
+    spans: &[Span],
+    default_bg: Rgb,
+    row_bg: Rgb,
+) {
     let right = left + width as usize;
     let mut col = 0usize;
     for span in spans {
+        let style = if span.style.bg == Some(default_bg) && row_bg != default_bg {
+            let mut s = span.style;
+            s.bg = Some(row_bg);
+            s
+        } else {
+            span.style
+        };
         for ch in span.text.chars() {
             if col >= right {
                 return;
@@ -460,9 +814,9 @@ fn draw_spans(canvas: &mut Canvas<'_>, x: u16, y: u16, width: u16, left: usize, 
                 }
                 if c == 0 && col >= left && col + cells <= right {
                     let shown = if ch == '\t' { " " } else { s };
-                    canvas.put(x + (cell_col - left) as u16, y, shown, span.style);
+                    canvas.put(x + (cell_col - left) as u16, y, shown, style);
                 } else {
-                    canvas.put(x + (cell_col - left) as u16, y, " ", Style::new().on(bg));
+                    canvas.put(x + (cell_col - left) as u16, y, " ", Style::new().on(row_bg));
                 }
             }
             col += cells;
@@ -684,7 +1038,7 @@ fn truncate_spans_with_ellipsis(spans: &[Span], max_width: usize, ellipsis_style
     out
 }
 
-fn is_hr(trimmed: &str) -> bool {
+pub fn is_hr(trimmed: &str) -> bool {
     if trimmed.len() < 3 {
         return false;
     }
@@ -708,7 +1062,7 @@ fn strip_heading(line: &str) -> Option<(usize, &str)> {
     None
 }
 
-fn strip_list_marker<'a>(s: &'a str, theme: &Theme) -> Option<(&'static str, Rgb, &'a str)> {
+fn strip_list_marker<'a>(s: &'a str, leading_ws: usize, theme: &Theme) -> Option<(&'static str, Rgb, &'a str)> {
     for marker in ["- ", "* ", "+ "] {
         if let Some(rest) = s.strip_prefix(marker) {
             if let Some(task) = rest.strip_prefix("[ ] ") {
@@ -717,7 +1071,8 @@ fn strip_list_marker<'a>(s: &'a str, theme: &Theme) -> Option<(&'static str, Rgb
             if let Some(task) = rest.strip_prefix("[x] ").or_else(|| rest.strip_prefix("[X] ")) {
                 return Some(("☑ ", theme.created, task));
             }
-            return Some(("• ", theme.text_accent, rest));
+            let bullet = if leading_ws >= 2 { "◦ " } else { "• " };
+            return Some((bullet, theme.text_accent, rest));
         }
     }
     None
@@ -735,65 +1090,240 @@ fn strip_ordered_marker(s: &str) -> Option<(&str, &str)> {
     None
 }
 
-/// Parse inline Markdown (`code`, **bold**, *italic*, ~~strike~~, [label](url)).
+/// Find the closing `delim` starting at `start` in `text`, skipping over inline `` `...` ``
+/// code spans so delimiters inside code do not prematurely close emphasis.
+fn find_delim_outside_code(text: &str, start: usize, delim: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let dbytes = delim.as_bytes();
+    let mut i = start;
+    while i + dbytes.len() <= bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let tick_delim = &text[i..i + ticks];
+            if let Some(rel_end) = text[i + ticks..].find(tick_delim) {
+                i += ticks + rel_end + ticks;
+                continue;
+            }
+        }
+        if &bytes[i..i + dbytes.len()] == dbytes {
+            return Some(i - start);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse a Markdown `[label](url)` link starting at byte offset `start` (where `bytes[start] == b'['`).
+/// Handles inline backticks inside `label`, nested `[...]` brackets, and balanced `(...)` in `url`.
+fn parse_md_link(text: &str, start: usize) -> Option<(&str, &str, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut bracket_depth = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let tick_delim = &text[i..i + ticks];
+            if let Some(rel_end) = text[i + ticks..].find(tick_delim) {
+                i += ticks + rel_end + ticks;
+                continue;
+            }
+        }
+        if bytes[i] == b'[' {
+            bracket_depth += 1;
+        } else if bytes[i] == b']' {
+            bracket_depth -= 1;
+            if bracket_depth == 0 {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if bracket_depth != 0 {
+        return None;
+    }
+    let label = &text[start + 1..i];
+    if label.is_empty() {
+        return None;
+    }
+    let paren_open = i + 1;
+    if bytes.get(paren_open) != Some(&b'(') {
+        return None;
+    }
+    let mut j = paren_open + 1;
+    let mut paren_depth = 1usize;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'(' {
+            paren_depth += 1;
+        } else if bytes[j] == b')' {
+            paren_depth -= 1;
+            if paren_depth == 0 {
+                break;
+            }
+        }
+        j += 1;
+    }
+    if paren_depth != 0 {
+        return None;
+    }
+    let raw_dest = text[paren_open + 1..j].trim();
+    if raw_dest.is_empty() {
+        return None;
+    }
+    // Strip optional title (`url "title"`) and angle brackets (`<url>`).
+    let url = if let Some(angled) = raw_dest.strip_prefix('<') {
+        angled.split_once('>').map(|(u, _)| u).unwrap_or(raw_dest)
+    } else {
+        raw_dest.split_whitespace().next().unwrap_or(raw_dest)
+    };
+    Some((label, url, j + 1))
+}
+
+/// Parse inline Markdown (`code`, **bold**, *italic*, ~~strike~~, [label](url)) into `Span`s.
 fn parse_inline(text: &str, base: Style, bg: Rgb, theme: &Theme) -> Vec<Span> {
+    rich_to_spans(&parse_inline_rich(text, base, bg, theme, None))
+}
+
+/// Parse inline Markdown into rich spans preserving nested styles and clickable link targets.
+pub fn parse_inline_rich(
+    text: &str,
+    base: Style,
+    bg: Rgb,
+    theme: &Theme,
+    active_link: Option<&str>,
+) -> Vec<RichSpan> {
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut out: Vec<Span> = Vec::new();
+    let mut out: Vec<RichSpan> = Vec::new();
     let mut plain = String::new();
     let mut i = 0usize;
 
-    let flush = |plain: &mut String, out: &mut Vec<Span>, style: Style| {
+    let flush = |plain: &mut String, out: &mut Vec<RichSpan>, style: Style, link: Option<&str>| {
         if !plain.is_empty() {
-            out.push(Span { text: std::mem::take(plain), style });
+            out.push(RichSpan {
+                text: std::mem::take(plain),
+                style,
+                link: link.map(str::to_string),
+            });
         }
     };
 
     while i < len {
-        // Inline code: `...`
+        // Backslash escape for ASCII punctuation (\*, \[, \`, \\, etc.)
+        if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1].is_ascii_punctuation() {
+            plain.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        // Inline code: `...` or ``...``
         if bytes[i] == b'`' {
-            if let Some(rel_end) = text[i + 1..].find('`') {
-                let code = &text[i + 1..i + 1 + rel_end];
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let delim = &text[i..i + ticks];
+            if let Some(rel_end) = text[i + ticks..].find(delim) {
+                let code = &text[i + ticks..i + ticks + rel_end];
                 if !code.is_empty() {
-                    flush(&mut plain, &mut out, base);
+                    flush(&mut plain, &mut out, base, active_link);
                     let code_bg = theme.elevated_surface.lerp(bg, 0.35);
-                    out.push(Span {
+                    let code_fg = if active_link.is_some() { theme.text_accent } else { theme.ansi[2] };
+                    let mut st = Style::colors(code_fg, code_bg);
+                    if base.bold {
+                        st = st.bold();
+                    }
+                    if base.underline {
+                        st = st.underline();
+                    }
+                    out.push(RichSpan {
                         text: code.to_string(),
-                        style: Style::colors(theme.ansi[2], code_bg),
+                        style: st,
+                        link: active_link.map(str::to_string),
                     });
-                    i += rel_end + 2;
+                    i += ticks + rel_end + ticks;
                     continue;
                 }
             }
         }
-        // Markdown link: [label](url)
+        // Markdown link: [label](url) — recursively renders nested `code`, **bold**, etc.
         if bytes[i] == b'[' {
-            if let Some(close_bracket) = text[i + 1..].find(']') {
-                let after_bracket = i + 1 + close_bracket + 1;
-                if after_bracket < len && bytes[after_bracket] == b'(' {
-                    if let Some(close_paren) = text[after_bracket + 1..].find(')') {
-                        let label = &text[i + 1..i + 1 + close_bracket];
-                        if !label.is_empty() {
-                            flush(&mut plain, &mut out, base);
-                            out.push(Span {
-                                text: label.to_string(),
-                                style: Style::colors(theme.text_accent, bg).underline(),
-                            });
-                            i = after_bracket + 1 + close_paren + 1;
-                            continue;
-                        }
-                    }
+            if let Some((label, url, end)) = parse_md_link(text, i) {
+                flush(&mut plain, &mut out, base, active_link);
+                let mut link_style = Style::colors(theme.text_accent, bg).underline();
+                if base.bold {
+                    link_style = link_style.bold();
                 }
+                if base.italic {
+                    link_style = link_style.italic();
+                }
+                out.extend(parse_inline_rich(label, link_style, bg, theme, Some(url)));
+                i = end;
+                continue;
+            }
+        }
+        // Autolink: <https://...> or <http://...>
+        if bytes[i] == b'<' {
+            if let Some(rel_gt) = text[i + 1..].find('>') {
+                let inside = &text[i + 1..i + 1 + rel_gt];
+                if inside.starts_with("https://") || inside.starts_with("http://") {
+                    flush(&mut plain, &mut out, base, active_link);
+                    let mut st = Style::colors(theme.text_accent, bg).underline();
+                    if base.bold {
+                        st = st.bold();
+                    }
+                    out.push(RichSpan {
+                        text: inside.to_string(),
+                        style: st,
+                        link: Some(inside.to_string()),
+                    });
+                    i += rel_gt + 2;
+                    continue;
+                }
+            }
+            // Common inline HTML tags: <code>, <kbd>, <b>, <strong>, <i>, <em>
+            if let Some((inner, tag, end)) = parse_inline_html_tag(text, i) {
+                flush(&mut plain, &mut out, base, active_link);
+                match tag {
+                    "code" | "kbd" => {
+                        let code_bg = theme.elevated_surface.lerp(bg, 0.35);
+                        let code_fg = if active_link.is_some() { theme.text_accent } else { theme.ansi[2] };
+                        let mut st = Style::colors(code_fg, code_bg);
+                        if base.bold {
+                            st = st.bold();
+                        }
+                        out.push(RichSpan {
+                            text: inner.to_string(),
+                            style: st,
+                            link: active_link.map(str::to_string),
+                        });
+                    }
+                    "b" | "strong" => out.extend(parse_inline_rich(inner, base.bold(), bg, theme, active_link)),
+                    "i" | "em" => out.extend(parse_inline_rich(inner, base.italic(), bg, theme, active_link)),
+                    _ => {}
+                }
+                i = end;
+                continue;
             }
         }
         // Bold: **...** or __...__
         if i + 1 < len && ((bytes[i] == b'*' && bytes[i + 1] == b'*') || (bytes[i] == b'_' && bytes[i + 1] == b'_')) {
             let delim = &text[i..i + 2];
-            if let Some(rel_end) = text[i + 2..].find(delim) {
+            if let Some(rel_end) = find_delim_outside_code(text, i + 2, delim) {
                 let inner = &text[i + 2..i + 2 + rel_end];
                 if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
-                    flush(&mut plain, &mut out, base);
-                    out.extend(parse_inline(inner, base.bold(), bg, theme));
+                    flush(&mut plain, &mut out, base, active_link);
+                    out.extend(parse_inline_rich(inner, base.bold(), bg, theme, active_link));
                     i += rel_end + 4;
                     continue;
                 }
@@ -801,13 +1331,13 @@ fn parse_inline(text: &str, base: Style, bg: Rgb, theme: &Theme) -> Vec<Span> {
         }
         // Strikethrough: ~~...~~
         if i + 1 < len && bytes[i] == b'~' && bytes[i + 1] == b'~' {
-            if let Some(rel_end) = text[i + 2..].find("~~") {
+            if let Some(rel_end) = find_delim_outside_code(text, i + 2, "~~") {
                 let inner = &text[i + 2..i + 2 + rel_end];
                 if !inner.is_empty() {
-                    flush(&mut plain, &mut out, base);
+                    flush(&mut plain, &mut out, base, active_link);
                     let mut st = Style::colors(theme.text_muted, bg);
                     st.strike = true;
-                    out.push(Span { text: inner.to_string(), style: st });
+                    out.extend(parse_inline_rich(inner, st, bg, theme, active_link));
                     i += rel_end + 4;
                     continue;
                 }
@@ -815,12 +1345,31 @@ fn parse_inline(text: &str, base: Style, bg: Rgb, theme: &Theme) -> Vec<Span> {
         }
         // Italic: *...* (single asterisk, not followed by space)
         if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] != b'*' && bytes[i + 1] != b' ' {
-            if let Some(rel_end) = text[i + 1..].find('*') {
+            if let Some(rel_end) = find_delim_outside_code(text, i + 1, "*") {
                 let inner = &text[i + 1..i + 1 + rel_end];
                 if !inner.is_empty() && !inner.ends_with(' ') {
-                    flush(&mut plain, &mut out, base);
-                    out.push(Span { text: inner.to_string(), style: base.italic() });
+                    flush(&mut plain, &mut out, base, active_link);
+                    out.extend(parse_inline_rich(inner, base.italic(), bg, theme, active_link));
                     i += rel_end + 2;
+                    continue;
+                }
+            }
+        }
+        // Word-boundary italic: _..._ (avoids matching snake_case identifiers)
+        if bytes[i] == b'_'
+            && i + 1 < len
+            && bytes[i + 1] != b'_'
+            && bytes[i + 1] != b' '
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            if let Some(rel_end) = find_delim_outside_code(text, i + 1, "_") {
+                let close = i + 1 + rel_end;
+                let after_ok = close + 1 >= len || !bytes[close + 1].is_ascii_alphanumeric();
+                let inner = &text[i + 1..close];
+                if after_ok && !inner.is_empty() && !inner.ends_with(' ') {
+                    flush(&mut plain, &mut out, base, active_link);
+                    out.extend(parse_inline_rich(inner, base.italic(), bg, theme, active_link));
+                    i = close + 1;
                     continue;
                 }
             }
@@ -829,8 +1378,25 @@ fn parse_inline(text: &str, base: Style, bg: Rgb, theme: &Theme) -> Vec<Span> {
         plain.push(ch);
         i += ch.len_utf8();
     }
-    flush(&mut plain, &mut out, base);
+    flush(&mut plain, &mut out, base, active_link);
     out
+}
+
+fn parse_inline_html_tag(text: &str, start: usize) -> Option<(&str, &'static str, usize)> {
+    let rest = &text[start..];
+    for tag in ["code", "kbd", "strong", "em", "b", "i"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        if rest.len() >= open.len() && rest[..open.len()].eq_ignore_ascii_case(&open) {
+            let after_open = &rest[open.len()..];
+            if let Some(rel_close) = after_open.to_ascii_lowercase().find(&close) {
+                let inner = &after_open[..rel_close];
+                let end = start + open.len() + rel_close + close.len();
+                return Some((inner, tag, end));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

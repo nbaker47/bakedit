@@ -166,6 +166,10 @@ impl EditorItem {
                 self.toggle_mode(cx);
                 true
             }
+            "bakedit::ActivateMarkdown" => {
+                self.activate_markdown(cx);
+                true
+            }
             "vim::NormalBefore" => {
                 self.back_to_nav();
                 true
@@ -250,6 +254,10 @@ impl EditorItem {
             return true;
         }
         if self.modal && !self.insert {
+            // In nav-mode Markdown, Space toggles a `<details>` summary or follows a link.
+            if text == " " && self.renders_markdown() {
+                self.activate_markdown(cx);
+            }
             // Nav mode types nothing, and a letter that means nothing here is not an error.
             return true;
         }
@@ -268,5 +276,73 @@ impl EditorItem {
         // editor::Paste elsewhere; both paste in either mode.
         self.run_command(Command::Paste(Clipboard::plain(text)), cx);
         true
+    }
+
+    /// Toggle a `<details>` summary or follow the Markdown link on the cursor's line (nav mode).
+    pub(super) fn activate_markdown(&mut self, cx: &mut Cx<'_>) -> bool {
+        if !self.renders_markdown() {
+            return false;
+        }
+        let line = self.cursor_line();
+        if self.mdview.toggle_at(line) {
+            return true;
+        }
+        if let Some(target) = self.mdview.first_link_on(line).map(str::to_string) {
+            self.follow_markdown_link(&target, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Follow a Markdown link target: `#anchor` jumps to a heading in this buffer,
+    /// `http(s)://` / `mailto:` opens in the OS browser, and local paths open in a tab.
+    pub(super) fn follow_markdown_link(&mut self, target: &str, cx: &mut Cx<'_>) {
+        let target = target.trim();
+        if target.is_empty() {
+            return;
+        }
+        if target.starts_with('#') {
+            if let Some(heading_line) = crate::markdown::find_heading_line(self.editor.buffer(), target) {
+                self.mdview.expand_containing(heading_line);
+                let pos = self.editor.buffer().line_to_char(heading_line);
+                self.editor.select_range(pos, pos);
+                self.reveal = Reveal::Center;
+            }
+            return;
+        }
+        if target.starts_with("http://") || target.starts_with("https://") || target.starts_with("mailto:") {
+            crate::external::open(target);
+            return;
+        }
+        // Local file path, optionally with `#L123` line fragment.
+        let (raw_path, fragment) = match target.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (target, None),
+        };
+        let line = fragment.and_then(|f| {
+            let digits = f.strip_prefix('L').or_else(|| f.strip_prefix('l'))?;
+            let num: String = digits.chars().take_while(|c| c.is_ascii_digit()).collect();
+            num.parse::<u32>().ok()
+        });
+        let raw_path = raw_path.strip_prefix("file://").unwrap_or(raw_path);
+        let path = if let Some(home) = raw_path.strip_prefix("~/") {
+            match dirs::home_dir() {
+                Some(h) => h.join(home),
+                None => std::path::PathBuf::from(raw_path),
+            }
+        } else {
+            let p = std::path::PathBuf::from(raw_path);
+            if p.is_relative() {
+                match self.file_path().and_then(|fp| fp.parent()) {
+                    Some(base) => base.join(p),
+                    None => p,
+                }
+            } else {
+                p
+            }
+        };
+        if path.is_file() {
+            cx.push(Effect::OpenFile { path, line, column: None, preview: false, focus: true });
+        }
     }
 }

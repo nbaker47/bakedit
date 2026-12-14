@@ -164,6 +164,7 @@ const PALETTE: &[(&str, Option<&str>, Option<&str>)] = &[
     // bakedit
     ("bakedit::ToggleNavLayer", None, Some("bakedit: toggle the nav layer (hold ; for arrows)")),
     ("bakedit::ToggleMode", None, Some("bakedit: switch between nav and edit mode")),
+    ("bakedit::ActivateMarkdown", None, Some("bakedit: toggle details section or follow Markdown link")),
     ("bakedit::ToggleEditMode", None, Some("bakedit: toggle nav and edit modes on or off")),
     ("bakedit::ShowKeybindings", None, Some("bakedit: show key bindings")),
     ("bakedit::ShowKeymapsGuide", None, Some("bakedit: keymaps and nav layer guide")),

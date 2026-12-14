@@ -63,6 +63,9 @@ impl EditorItem {
 
     /// How many soft-wrap rows `line` takes.
     pub(super) fn rows_in(&self, line: usize) -> usize {
+        if let Some(rows) = self.mdview.rows(line) {
+            return rows;
+        }
         if let Some(rows) = self.images.rows(line) {
             return rows;
         }
@@ -98,7 +101,7 @@ impl EditorItem {
     /// `pos` moved down by `n` rows, stopping at the last row of the file.
     pub(super) fn advance(&self, pos: Scroll, n: usize) -> Scroll {
         let last = self.editor.buffer().len_lines().saturating_sub(1);
-        if !self.wrapping() && !self.images.any() {
+        if !self.wrapping() && !self.images.any() && !self.mdview.any() {
             return Scroll { line: (pos.line + n).min(last), row: 0 };
         }
         let mut pos = pos;
@@ -124,7 +127,7 @@ impl EditorItem {
 
     /// `pos` moved up by `n` rows, stopping at the top of the file.
     pub(super) fn retreat(&self, pos: Scroll, n: usize) -> Scroll {
-        if !self.wrapping() && !self.images.any() {
+        if !self.wrapping() && !self.images.any() && !self.mdview.any() {
             return Scroll { line: pos.line.saturating_sub(n), row: 0 };
         }
         let mut pos = pos;
@@ -162,7 +165,9 @@ impl EditorItem {
     /// Where the cursor is as a scroll position: its line and soft-wrap row.
     pub(super) fn cursor_row(&self) -> Scroll {
         let position = self.editor.display_position(self.cursor());
-        if self.images.is_hidden(position.line) {
+        if self.mdview.is_hidden(position.line) {
+            Scroll { line: self.mdview.anchor_for(position.line), row: 0 }
+        } else if self.images.is_hidden(position.line) {
             Scroll { line: self.images.anchor_for(position.line), row: 0 }
         } else {
             Scroll { line: position.line, row: position.row }

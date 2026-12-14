@@ -149,8 +149,29 @@ impl EditorItem {
             return true;
         }
         self.find_focus_editor();
-        let pos = self.position_at_cell(col, row);
         let in_gutter = col < self.geo.text.x;
+
+        // In nav-mode Markdown, a plain single click on a `<details>` summary toggles it,
+        // and a click on a rendered link follows it (anchor jump, browser URL, or local file).
+        if self.renders_markdown() && !in_gutter && event.mods.is_empty() {
+            let last = self.geo.rows.len() - 1;
+            let index = (row.saturating_sub(self.geo.text.y) as usize).min(last);
+            let (shown_line, shown_row) = (self.geo.rows[index].line, self.geo.rows[index].row);
+            let display_col = self.left + col.saturating_sub(self.geo.text.x) as usize;
+            if self.mdview.is_summary(shown_line) {
+                let pos = self.editor.buffer().line_to_char(shown_line);
+                self.editor.select_range(pos, pos);
+                self.mdview.toggle_at(shown_line);
+                self.reveal = Reveal::No;
+                return true;
+            }
+            if let Some(target) = self.mdview.link_at(shown_line, shown_row, display_col).map(str::to_string) {
+                self.follow_markdown_link(&target, cx);
+                return true;
+            }
+        }
+
+        let pos = self.position_at_cell(col, row);
         self.editor.break_undo_group();
 
         let clicks = match self.mouse.last_click {

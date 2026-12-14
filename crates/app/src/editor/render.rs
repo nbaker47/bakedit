@@ -282,9 +282,13 @@ impl EditorItem {
         self.images.set_layout(text_width, body.height, cell, crate::items::image::kitty_graphics_supported(), theme.editor_bg);
         self.images.refresh(renders_markdown, self.editor.buffer(), base_dir.as_deref());
         self.images.poll();
-        let image_lines = self.images.lines();
-        if self.editor.settings().unwrapped_lines != image_lines {
-            self.editor.settings_mut().unwrapped_lines = image_lines;
+        self.mdview.refresh(renders_markdown, self.editor.buffer(), text_width, theme);
+        let mut unwrapped_lines = self.images.lines();
+        unwrapped_lines.extend(self.mdview.managed_lines());
+        unwrapped_lines.sort_unstable();
+        unwrapped_lines.dedup();
+        if self.editor.settings().unwrapped_lines != unwrapped_lines {
+            self.editor.settings_mut().unwrapped_lines = unwrapped_lines;
         }
         self.apply_reveal(rows, settings.vertical_scroll_margin as usize);
 
@@ -365,11 +369,12 @@ impl EditorItem {
                     fence_lang_cur = crate::markdown::fence_lang(&text).map(|s| s.to_ascii_lowercase());
                 }
             }
-            if render_md && self.images.is_hidden(line) {
+            if render_md && (self.mdview.is_hidden(line) || self.images.is_hidden(line)) {
                 scroll = Scroll { line: line + 1, row: 0 };
                 continue;
             }
-            let image_block = if render_md { self.images.block(line) } else { None };
+            let md_block = if render_md { self.mdview.block(line).cloned() } else { None };
+            let image_block = if render_md && md_block.is_none() { self.images.block(line) } else { None };
             if image_block.is_some() {
                 self.images.ensure(line, cx.project);
             }
@@ -415,6 +420,8 @@ impl EditorItem {
             let ranges: Vec<Range<usize>> = if let Some(block) = &image_block {
                 // One empty row per screen row the picture takes; the picture is drawn over them.
                 vec![0..0; block.rows as usize]
+            } else if let Some(block) = &md_block {
+                vec![0..0; block.rows.len().max(1)]
             } else if in_mermaid && cached_mermaid.is_some() {
                 vec![0..0]
             } else if wrap.is_some() {
@@ -559,6 +566,20 @@ impl EditorItem {
                         row_bg,
                         theme,
                     );
+                } else if let Some(block) = &md_block {
+                    canvas.fill(Rect::new(self.geo.text.x, y, text_width, 1), row_bg);
+                    if let Some(drow) = block.rows.get(row_index) {
+                        crate::markdown::draw_spans_with_bg(
+                            canvas,
+                            self.geo.text.x,
+                            y,
+                            text_width,
+                            self.left,
+                            &drow.spans,
+                            self.mdview.bg(),
+                            row_bg,
+                        );
+                    }
                 } else if use_md && row_index == 0 && line_selections.is_empty() && matches.is_empty() {
                     canvas.fill(Rect::new(self.geo.text.x, y, text_width, 1), row_bg);
                     crate::markdown::draw_line(canvas, self.geo.text.x, y, text_width, self.left, &text, row_bg, theme, was_in_fence);

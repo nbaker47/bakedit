@@ -763,6 +763,12 @@
       "ctrl-t": null
     }
   },
+  {
+    "context": "Editor && mode == full && vim_mode == normal && extension == md",
+    "bindings": {
+      "enter": "bakedit::ActivateMarkdown"
+    }
+  },
 
   // ─────────────────────────────────────────────────────────────────────────────────────
   // 4. bakedit extras

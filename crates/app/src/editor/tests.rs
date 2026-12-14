@@ -1735,6 +1735,63 @@ fn kitty_mermaid_block_renders_as_inline_image_and_collapses_source() {
 }
 
 #[test]
+fn markdown_details_collapse_and_toggle_in_nav_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.vim_mode = true;
+    harness.settings.breadcrumbs = false;
+    let doc = "# Guide\n\n<details>\n<summary>Click to expand</summary>\n\nHidden body line\n\n</details>\n\nAfter section\n";
+    let mut item = EditorItem::page("guide.md", doc, Some("Markdown"), &mut harness.cx());
+    let (text, _, _) = harness.draw(&mut item, 80, 30);
+    assert!(text.contains("▶ Click to expand"), "collapsed summary should show arrow:\n{text}");
+    assert!(!text.contains("Hidden body line"), "body should be hidden while collapsed:\n{text}");
+    assert!(!text.contains("<details>"), "raw details tag should be hidden:\n{text}");
+    assert!(text.contains("After section"), "following content should be visible:\n{text}");
+
+    // Move cursor to the summary line (line 3) and activate to expand.
+    let summary_pos = item.editor.buffer().line_to_char(3);
+    item.editor.select_range(summary_pos, summary_pos);
+    item.handle_action(&Action::new("bakedit::ActivateMarkdown"), &mut harness.cx());
+    let (expanded, _, _) = harness.draw(&mut item, 80, 30);
+    assert!(expanded.contains("▼ Click to expand"), "expanded summary should show down arrow:\n{expanded}");
+    assert!(expanded.contains("Hidden body line"), "body should be visible when expanded:\n{expanded}");
+    assert!(!expanded.contains("</details>"), "closing details tag should be hidden:\n{expanded}");
+
+    // Switching to edit mode reveals raw HTML tags.
+    item.handle_action(&Action::new("bakedit::ToggleMode"), &mut harness.cx());
+    let (edit_text, _, _) = harness.draw(&mut item, 80, 30);
+    assert!(edit_text.contains("<details>") && edit_text.contains("</details>"), "{edit_text}");
+}
+
+#[test]
+fn markdown_multiline_bold_link_renders_cleanly_and_jumps_to_heading() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut harness = Harness::new(dir.path());
+    harness.settings.vim_mode = true;
+    harness.settings.breadcrumbs = false;
+    let doc = concat!(
+        "### Which path do you need?\n\n",
+        "- **[1. Image changes: `fcos/image/Containerfile`, `rootfs/`, GPU\n",
+        "  pins](#1-image-changes-fcosimagecontainerfile-rootfs-gpu-pins)** —\n",
+        "  triggers a new `fcos-image-build`.\n\n",
+        "### 1. Image changes: `fcos/image/Containerfile`, `rootfs/`, GPU pins\n\n",
+        "Target section body.\n",
+    );
+    let mut item = EditorItem::page("README.md", doc, Some("Markdown"), &mut harness.cx());
+    let (text, _, _) = harness.draw(&mut item, 100, 30);
+    assert!(text.contains("1. Image changes:"), "rendered link label missing:\n{text}");
+    assert!(text.contains("fcos/image/Containerfile"), "inline code inside link missing:\n{text}");
+    assert!(!text.contains("](#1-image-changes"), "raw link URL should not leak:\n{text}");
+    assert!(!text.contains("**["), "raw bold/link markers should not leak:\n{text}");
+
+    // Activating on the list item line (line 2) jumps cursor to heading on line 6.
+    let list_pos = item.editor.buffer().line_to_char(2);
+    item.editor.select_range(list_pos, list_pos);
+    item.handle_action(&Action::new("bakedit::ActivateMarkdown"), &mut harness.cx());
+    assert_eq!(item.cursor_line(), 6, "cursor should jump to matching heading");
+}
+
+#[test]
 fn ctrl_l_selects_lines_and_ctrl_alt_l_opens_go_to_line() {
     use crate::clipboard::{Clipboard, MemoryBackend};
     use crate::factory::{AppFactory, AppSource};
