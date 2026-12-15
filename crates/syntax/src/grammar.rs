@@ -1506,6 +1506,106 @@ pub(crate) static GIT_COMMIT: GrammarSpec = GrammarSpec {
     outline_loaded: OnceLock::new(),
 };
 
+/// Highlight query for HCL / Terraform (`tree-sitter-hcl` does not bundle one).
+const HCL_HIGHLIGHTS: &str = r#"
+(comment) @comment
+
+(variable_expr (identifier) @variable)
+(get_attr (identifier) @property)
+(for_intro (identifier) @variable)
+(template_for_start (identifier) @variable)
+
+(block (identifier) @type)
+(block . (identifier) @keyword)
+
+(attribute (identifier) @property)
+(object_elem key: (expression (variable_expr (identifier) @property)))
+
+(function_call (identifier) @function)
+
+[
+  "for"
+  "in"
+  "if"
+  "else"
+  "endif"
+  "endfor"
+] @keyword
+
+(bool_lit) @boolean
+(null_lit) @constant
+(numeric_lit) @number
+
+(string_lit) @string
+(quoted_template_start) @string
+(quoted_template_end) @string
+(template_literal) @string
+(heredoc_start) @punctuation.special
+(heredoc_identifier) @constant
+
+(template_interpolation) @embedded
+(template_interpolation_start) @punctuation.special
+(template_interpolation_end) @punctuation.special
+(template_directive_start) @punctuation.special
+(template_directive_end) @punctuation.special
+(strip_marker) @punctuation.special
+
+[
+  "="
+  ":"
+  "=>"
+  "?"
+  "!"
+  "-"
+  "+"
+  "*"
+  "/"
+  "%"
+  ">"
+  ">="
+  "<"
+  "<="
+  "=="
+  "!="
+  "&&"
+  "||"
+  ".*"
+  "[*]"
+  (ellipsis)
+] @operator
+
+[
+  (block_start)
+  (block_end)
+  (tuple_start)
+  (tuple_end)
+  (object_start)
+  (object_end)
+  "("
+  ")"
+  "["
+  "]"
+] @punctuation.bracket
+
+[
+  ","
+  "."
+] @punctuation.delimiter
+"#;
+
+pub(crate) static HCL: GrammarSpec = GrammarSpec {
+    name: "hcl",
+    language: || tree_sitter_hcl::LANGUAGE.into(),
+    highlights: &[HCL_HIGHLIGHTS],
+    injections: &[],
+    locals: &[],
+    precedence: Precedence::LastWins,
+    children: InjectedChildren::ExcludeAll,
+    outline: &[],
+    loaded: OnceLock::new(),
+    outline_loaded: OnceLock::new(),
+};
+
 pub(crate) static REGEX: GrammarSpec = GrammarSpec {
     name: "regex",
     language: || tree_sitter_regex::LANGUAGE.into(),
@@ -1570,6 +1670,7 @@ pub(crate) static ALL: &[&GrammarSpec] = &[
     &DART,
     &GOMOD,
     &GIT_COMMIT,
+    &HCL,
     &REGEX,
 ];
 

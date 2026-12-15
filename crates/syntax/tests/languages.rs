@@ -1592,6 +1592,49 @@ fn git_commit() {
 }
 
 #[test]
+fn terraform() {
+    check(
+        "terraform",
+        &[
+            ("# Provision an instance.", "comment"),
+            ("variable", "keyword"),
+            ("resource", "keyword"),
+            ("\"aws_instance\"", "string"),
+            ("count", "property"),
+            ("2", "number"),
+            ("true", "boolean"),
+            ("null", "constant"),
+            ("lower", "function"),
+            ("Name", "property"),
+            ("${«var».env}", "variable"),
+            ("${var.«env»}", "property"),
+            ("for", "keyword"),
+            ("for k «in» var", "keyword"),
+            ("if", "keyword"),
+        ],
+    );
+}
+
+#[test]
+fn hcl() {
+    check(
+        "hcl",
+        &[
+            ("// Nomad job spec.", "comment"),
+            ("«job» \"api\"", "keyword"),
+            ("\"api\"", "string"),
+            ("datacenters", "property"),
+            ("50", "number"),
+            ("false", "boolean"),
+            ("<<-", "punctuation.special"),
+            ("EOF", "constant"),
+            ("var", "variable"),
+            ("name", "property"),
+        ],
+    );
+}
+
+#[test]
 fn every_language_with_a_grammar_has_a_sample_and_every_sample_is_checked() {
     let checked = include_str!("languages.rs");
     for language in bakedit_syntax::languages()

@@ -4,9 +4,9 @@
 //! tabs, Dart two columns and soft wrap to Markdown, plain text and commit messages;
 //! JavaScript, TypeScript, TSX, JSON, YAML and Markdown are two columns in Zed as well (set
 //! in each language's own `config.toml` rather than in the settings file). Makefiles and
-//! `go.mod` use hard tabs because their tools require or write them. A few languages that
-//! have no grammar here follow their own formatter: two columns for Terraform, HCL, Proto
-//! and GraphQL, hard tabs for GDScript. Everything else is four spaces.
+//! `go.mod` use hard tabs because their tools require or write them. Terraform, HCL, Proto
+//! and GraphQL follow their own formatters with two columns, and GDScript uses hard tabs.
+//! Everything else is four spaces.
 //!
 //! For the languages Zed itself ships, the file names, word characters and autoclosed quotes
 //! follow its `config.toml` too. That is why a `.h` file is C++ (a C++ parser reads a C
@@ -530,9 +530,6 @@ pub(crate) static LANGUAGES: &[Language] = &[
         grammar: Some(&grammar::GIT_COMMIT),
         ..BASE
     },
-    // The languages below were wanted with highlighting, but have no grammar crate that both
-    // builds against this tree-sitter and ships a usable highlights query. They are plain
-    // text with the right conventions.
     Language {
         id: "terraform",
         name: "Terraform",
@@ -542,6 +539,7 @@ pub(crate) static LANGUAGES: &[Language] = &[
         block_comment: C_BLOCK,
         autoclose: CLOSE_DOUBLE,
         tab_size: 2,
+        grammar: Some(&grammar::HCL),
         ..BASE
     },
     Language {
@@ -552,8 +550,12 @@ pub(crate) static LANGUAGES: &[Language] = &[
         block_comment: C_BLOCK,
         autoclose: CLOSE_DOUBLE,
         tab_size: 2,
+        grammar: Some(&grammar::HCL),
         ..BASE
     },
+    // The languages below were wanted with highlighting, but have no grammar crate that both
+    // builds against this tree-sitter and ships a usable highlights query. They are plain
+    // text with the right conventions.
     Language {
         id: "gdscript",
         name: "GDScript",
@@ -763,8 +765,10 @@ mod tests {
         assert_eq!(name_of("diff"), Some("diff"));
         assert_eq!(name_of("rust"), Some("rust"));
         assert_eq!(name_of("py"), Some("python"));
+        assert_eq!(name_of("terraform"), Some("hcl"));
+        assert_eq!(name_of("hcl"), Some("hcl"));
         // Languages this crate knows but cannot highlight, and ones it does not know.
-        assert_eq!(name_of("terraform"), None);
+        assert_eq!(name_of("gdscript"), None);
         assert_eq!(name_of("plain"), None);
         assert_eq!(name_of("jsdoc"), None);
         assert_eq!(name_of("comment"), None);

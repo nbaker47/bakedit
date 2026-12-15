@@ -140,6 +140,14 @@ pub const SAMPLES: &[Sample] = &[
         language: "git_commit",
         text: GIT_COMMIT,
     },
+    Sample {
+        language: "terraform",
+        text: TERRAFORM,
+    },
+    Sample {
+        language: "hcl",
+        text: HCL,
+    },
 ];
 
 pub const RUST: &str = r##"//! Module docs.
@@ -955,6 +963,34 @@ Signed-off-by: Some One <some.one@example.com>
 #	modified:   crates/syntax/src/lib.rs
 #	new file:   crates/syntax/src/highlight.rs
 #
+"##;
+
+pub const TERRAFORM: &str = r##"# Provision an instance.
+variable "env" {
+  default = "prod"
+}
+
+resource "aws_instance" "web" {
+  count         = 2
+  monitoring    = true
+  metadata      = null
+  instance_type = lower("T3.MICRO")
+  tags = {
+    Name = "web-${var.env}"
+    List = [for k in var.keys : k if k != ""]
+  }
+}
+"##;
+
+pub const HCL: &str = r##"// Nomad job spec.
+job "api" {
+  datacenters = ["us-east-1"]
+  priority    = 50
+  enabled     = false
+  note        = <<-EOF
+    hello ${var.name}
+  EOF
+}
 "##;
 
 /// The language with this id, which must exist.
