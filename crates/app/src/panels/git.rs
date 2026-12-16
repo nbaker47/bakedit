@@ -2138,7 +2138,9 @@ impl View for GitPanel {
                             if *cx.project.diff_base() != want {
                                 cx.push(Effect::SetDiffBase(Some(self.branch_base.clone())));
                             }
-                            cx.push(Effect::ShowProjectDiff { path: Some(path), focus: false });
+                            cx.push(Effect::ShowProjectDiff { path: Some(path.clone()), focus: false });
+                            cx.push(Effect::RevealInProjectPanel(path));
+                            cx.push(Effect::Focus(Focus::Panel(PanelId::Git)));
                         }
                     }
                     return true;
@@ -2161,7 +2163,9 @@ impl View for GitPanel {
                             if *cx.project.diff_base() != want {
                                 cx.push(Effect::SetCommitDiff { sha: commit.sha, label: commit.short });
                             }
-                            cx.push(Effect::ShowProjectDiff { path: Some(path), focus: false });
+                            cx.push(Effect::ShowProjectDiff { path: Some(path.clone()), focus: false });
+                            cx.push(Effect::RevealInProjectPanel(path));
+                            cx.push(Effect::Focus(Focus::Panel(PanelId::Git)));
                         }
                     }
                     return true;
@@ -2182,7 +2186,9 @@ impl View for GitPanel {
                             if *cx.project.diff_base() != DiffBase::Uncommitted {
                                 cx.push(Effect::SetDiffBase(None));
                             }
-                            cx.push(Effect::ShowProjectDiff { path: Some(path), focus: false });
+                            cx.push(Effect::ShowProjectDiff { path: Some(path.clone()), focus: false });
+                            cx.push(Effect::RevealInProjectPanel(path));
+                            cx.push(Effect::Focus(Focus::Panel(PanelId::Git)));
                         }
                     }
                 }
@@ -2602,7 +2608,10 @@ mod tests {
         // Rows: header, Tracked, a.txt, Untracked, b.txt.
         panel.handle_mouse(&click(10, 4), area, &mut harness.cx());
         assert_eq!(panel.changes[panel.selected].path, Path::new("b.txt"));
-        assert!(harness.take_effects().iter().any(|e| matches!(e, Effect::ShowProjectDiff { .. })));
+        let effects = harness.take_effects();
+        assert!(effects.iter().any(|e| matches!(e, Effect::ShowProjectDiff { .. })), "{effects:?}");
+        assert!(effects.contains(&Effect::RevealInProjectPanel(dir.path().join("b.txt"))), "{effects:?}");
+        assert!(effects.contains(&Effect::Focus(Focus::Panel(PanelId::Git))), "{effects:?}");
         panel.handle_mouse(&click(1, 2), area, &mut harness.cx());
         until(&mut harness, &mut panel, "a.txt staged", |p| p.changes.iter().any(|c| c.path == Path::new("a.txt") && c.stage == StageState::Staged));
         // A click in the message box moves the focus there.
