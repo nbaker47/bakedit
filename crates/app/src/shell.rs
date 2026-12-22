@@ -75,6 +75,8 @@ pub enum Request {
     ToggleAgentDots,
     /// Persist `project_panel.git_diff_on_select` to settings.json.
     SaveProjectPanelGitDiff(bool),
+    /// Persist `git_panel.single_file_diff` to settings.json.
+    SaveGitPanelSingleFileDiff(bool),
     /// Persist the current terminal font-size zoom offset.
     SaveZoomOffset(i32),
     /// Save onboarding choices (`agent_dots` + `theme`) and write the onboarded marker.
@@ -754,6 +756,18 @@ impl Shell {
                             "File tree: git diff preview on"
                         } else {
                             "File tree: editor preview on (git diff preview off)"
+                        };
+                        self.set_status(msg, false);
+                    }
+                    "ToggleSingleFileDiff" if id == PanelId::Git => {
+                        self.settings.git_panel.single_file_diff =
+                            !self.settings.git_panel.single_file_diff;
+                        let enabled = self.settings.git_panel.single_file_diff;
+                        self.requests.push(Request::SaveGitPanelSingleFileDiff(enabled));
+                        let msg = if enabled {
+                            "Git diff: single-file inline mode on"
+                        } else {
+                            "Git diff: chained project diff mode"
                         };
                         self.set_status(msg, false);
                     }

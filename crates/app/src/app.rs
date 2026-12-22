@@ -835,6 +835,15 @@ impl App {
                 );
                 self.config.changed();
             }
+            Request::SaveGitPanelSingleFileDiff(enabled) => {
+                let _ = settings::save_nested_value(
+                    &settings::settings_path(),
+                    "git_panel",
+                    "single_file_diff",
+                    serde_json::Value::Bool(enabled),
+                );
+                self.config.changed();
+            }
             Request::SaveZoomOffset(offset) => {
                 self.window_state.zoom_offset = offset;
                 window_state::spawn_capture_and_save(self.state_dir.clone(), self.window_state.clone());

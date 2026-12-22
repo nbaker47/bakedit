@@ -56,6 +56,9 @@ const MAX_ROWS: usize = 120_000;
 const MAX_HIGHLIGHT_LINES: usize = 6000;
 /// On-disk files larger than this fall back to per-hunk snippet highlighting.
 const MAX_FULL_FILE_BYTES: u64 = 512 * 1024;
+/// Maximum line count expanded in full-file single-file inline diff mode before falling
+/// back to hunk excerpts.
+const MAX_INLINE_FILE_LINES: usize = 20_000;
 const TAB: usize = 4;
 
 type Spans = Vec<(Range<usize>, CaptureId)>;
@@ -147,6 +150,11 @@ pub struct ProjectDiff {
     top: Option<PathBuf>,
     /// In-diff find bar (`Ctrl+F` / `Cmd+F`).
     find: Option<DiffFindBar>,
+    /// Mirrors `cx.settings.git_panel.single_file_diff`: when true, show only `active_file`
+    /// with its diff hunks woven inline into the full file instead of chaining all files.
+    single_file: bool,
+    /// Relative path of the currently focused file in single-file inline diff mode.
+    active_file: Option<PathBuf>,
 }
 
 fn status_letter(status: DiffStatus) -> &'static str {
@@ -208,28 +216,22 @@ fn note_for(file: &FileDiff) -> Option<String> {
     }
 }
 
-/// Highlight the full new (and reconstructed old) file when the on-disk file matches the
-/// diff's new side. This preserves multi-line context across hunks — e.g. a hunk starting
-/// inside a YAML `script: |` block or Bash heredoc still gets full embedded-language
-/// highlighting instead of falling back to unstyled text.
-fn full_file_highlights(
-    highlighter: &mut Highlighter,
-    language: &'static bakedit_syntax::Language,
-    file: &FileDiff,
-    root: Option<&Path>,
-) -> Option<(LineHighlights, Option<LineHighlights>)> {
+/// Read the on-disk file for `file` when it exists, fits within `max_bytes`/`max_lines`,
+/// and matches the diff's new-side lines (skips deleted files and historical commits whose
+/// working-tree copy has moved on).
+fn read_matching_new_file(file: &FileDiff, root: Option<&Path>, max_bytes: u64, max_lines: usize) -> Option<String> {
     if file.status == DiffStatus::Deleted {
         return None;
     }
     let path = root?.join(&file.path);
     let meta = std::fs::metadata(&path).ok()?;
-    if meta.len() > MAX_FULL_FILE_BYTES {
+    if meta.len() > max_bytes {
         return None;
     }
     let raw = std::fs::read_to_string(&path).ok()?;
     let new_text = if raw.contains('\r') { raw.replace("\r\n", "\n") } else { raw };
     let new_lines: Vec<&str> = new_text.split('\n').collect();
-    if new_lines.len() > MAX_HIGHLIGHT_LINES {
+    if new_lines.len() > max_lines {
         return None;
     }
     // Verify the file on disk matches the diff's new side (e.g. skip for historical commits
@@ -247,6 +249,21 @@ fn full_file_highlights(
             }
         }
     }
+    Some(new_text)
+}
+
+/// Highlight the full new (and reconstructed old) file when the on-disk file matches the
+/// diff's new side. This preserves multi-line context across hunks — e.g. a hunk starting
+/// inside a YAML `script: |` block or Bash heredoc still gets full embedded-language
+/// highlighting instead of falling back to unstyled text.
+fn full_file_highlights(
+    highlighter: &mut Highlighter,
+    language: &'static bakedit_syntax::Language,
+    file: &FileDiff,
+    root: Option<&Path>,
+) -> Option<(LineHighlights, Option<LineHighlights>)> {
+    let new_text = read_matching_new_file(file, root, MAX_FULL_FILE_BYTES, MAX_HIGHLIGHT_LINES)?;
+    let new_lines: Vec<&str> = new_text.split('\n').collect();
     let full_new = highlight_lines(highlighter, language, &new_text)?;
     let has_removed = file
         .hunks
@@ -289,11 +306,217 @@ fn reconstruct_old_text(new_lines: &[&str], hunks: &[bakedit_git::Hunk]) -> Opti
     Some(old_lines.join("\n"))
 }
 
-/// The rows of every file, coloured. Runs on a worker thread.
-fn build(files: Vec<FileDiff>, root: Option<&Path>) -> Loaded {
+/// Append hunk-by-hunk rows for `file` into `rows`, updating `widest`.
+fn append_hunk_rows(
+    index: usize,
+    file: &FileDiff,
+    root: Option<&Path>,
+    highlighter: &mut Highlighter,
+    rows: &mut Vec<DiffRow>,
+    widest: &mut u32,
+) {
+    let language = bakedit_syntax::language_for_path(&file.path, None).filter(|language| language.has_grammar());
+    let total: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
+    let colour = language.filter(|_| total <= MAX_HIGHLIGHT_LINES);
+    let full = colour.and_then(|language| full_file_highlights(highlighter, language, file, root));
+    for hunk in &file.hunks {
+        let header = format!("@@ -{},{} +{},{} @@ {}", hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines, hunk.header.trim());
+        rows.push(DiffRow::Hunk { file: index, header: header.trim_end().to_string() });
+        let text_of = |line: &bakedit_git::DiffLine| line.text.trim_end_matches(['\r', '\n']).to_string();
+        // Fall back to colouring each hunk as a snippet when full-file context is unavailable.
+        let side = |keep: DiffLineKind| -> String {
+            let lines: Vec<String> = hunk.lines.iter().filter(|l| l.kind == DiffLineKind::Context || l.kind == keep).map(text_of).collect();
+            lines.join("\n")
+        };
+        let hunk_new = if full.is_none() {
+            colour.and_then(|language| highlight_lines(highlighter, language, &side(DiffLineKind::Added)))
+        } else {
+            None
+        };
+        let hunk_old = if full.as_ref().and_then(|(_, old)| old.as_ref()).is_none() {
+            colour.and_then(|language| highlight_lines(highlighter, language, &side(DiffLineKind::Removed)))
+        } else {
+            None
+        };
+        let (mut new_index, mut old_index) = (0, 0);
+        for line in &hunk.lines {
+            *widest = (*widest).max(line.old_no.unwrap_or(0)).max(line.new_no.unwrap_or(0));
+            let spans = match line.kind {
+                DiffLineKind::Context => {
+                    new_index += 1;
+                    old_index += 1;
+                    match (&full, line.new_no) {
+                        (Some((full_new, _)), Some(no)) if no > 0 => full_new.spans_for_line((no - 1) as usize).to_vec(),
+                        _ => spans_of(&hunk_new, new_index - 1),
+                    }
+                }
+                DiffLineKind::Added => {
+                    new_index += 1;
+                    match (&full, line.new_no) {
+                        (Some((full_new, _)), Some(no)) if no > 0 => full_new.spans_for_line((no - 1) as usize).to_vec(),
+                        _ => spans_of(&hunk_new, new_index - 1),
+                    }
+                }
+                DiffLineKind::Removed => {
+                    old_index += 1;
+                    match (&full, line.old_no) {
+                        (Some((_, Some(full_old))), Some(no)) if no > 0 => full_old.spans_for_line((no - 1) as usize).to_vec(),
+                        _ => spans_of(&hunk_old, old_index - 1),
+                    }
+                }
+            };
+            rows.push(DiffRow::Line { file: index, kind: line.kind, old: line.old_no, new: line.new_no, text: text_of(line), spans });
+        }
+    }
+}
+
+/// Append the entire file with `file.hunks` woven inline (no `@@ ... @@` hunk breaks).
+/// Returns `false` when the full on-disk file is unavailable or does not match the diff's
+/// new side (e.g. deleted files, historical commits, or very large files), so the caller
+/// can fall back to hunk excerpts for that single file.
+fn append_inline_file_rows(
+    index: usize,
+    file: &FileDiff,
+    root: Option<&Path>,
+    highlighter: &mut Highlighter,
+    rows: &mut Vec<DiffRow>,
+    widest: &mut u32,
+) -> bool {
+    let Some(new_text) = read_matching_new_file(file, root, MAX_FULL_FILE_BYTES * 4, MAX_INLINE_FILE_LINES) else {
+        return false;
+    };
+    let mut new_lines: Vec<&str> = new_text.split('\n').collect();
+    // A trailing newline produces an empty phantom element after split('\n'); drop it so
+    // the rendered file does not show an extra blank line at EOF.
+    if new_text.ends_with('\n') {
+        new_lines.pop();
+    }
+    let language = bakedit_syntax::language_for_path(&file.path, None).filter(|language| language.has_grammar());
+    let colour = language.filter(|_| new_lines.len() <= MAX_HIGHLIGHT_LINES);
+    let full_new = colour.and_then(|lang| highlight_lines(highlighter, lang, &new_text));
+    let has_removed = file
+        .hunks
+        .iter()
+        .any(|h| h.lines.iter().any(|l| l.kind == DiffLineKind::Removed));
+    let full_old = if has_removed {
+        colour.and_then(|lang| {
+            reconstruct_old_text(&new_lines, &file.hunks)
+                .and_then(|old_text| highlight_lines(highlighter, lang, &old_text))
+        })
+    } else {
+        None
+    };
+
+    let mut new_cursor = 0usize; // 0-based index into new_lines
+    let mut old_cursor = 0usize; // 0-based line index on old side
+
+    let push_context = |rows: &mut Vec<DiffRow>, widest: &mut u32, new_idx: usize, old_idx: usize| {
+        let new_no = (new_idx + 1) as u32;
+        let old_no = (old_idx + 1) as u32;
+        *widest = (*widest).max(new_no).max(old_no);
+        let spans = spans_of(&full_new, new_idx);
+        rows.push(DiffRow::Line {
+            file: index,
+            kind: DiffLineKind::Context,
+            old: Some(old_no),
+            new: Some(new_no),
+            text: new_lines[new_idx].to_string(),
+            spans,
+        });
+    };
+
+    for hunk in &file.hunks {
+        let hunk_new_start = if hunk.new_lines == 0 {
+            (hunk.new_start as usize).min(new_lines.len())
+        } else {
+            (hunk.new_start.saturating_sub(1) as usize).min(new_lines.len())
+        };
+        while new_cursor < hunk_new_start {
+            push_context(rows, widest, new_cursor, old_cursor);
+            new_cursor += 1;
+            old_cursor += 1;
+        }
+        for line in &hunk.lines {
+            let text = line.text.trim_end_matches(['\r', '\n']).to_string();
+            *widest = (*widest).max(line.old_no.unwrap_or(0)).max(line.new_no.unwrap_or(0));
+            match line.kind {
+                DiffLineKind::Context => {
+                    let spans = line
+                        .new_no
+                        .and_then(|no| no.checked_sub(1))
+                        .map(|i| spans_of(&full_new, i as usize))
+                        .unwrap_or_default();
+                    rows.push(DiffRow::Line { file: index, kind: DiffLineKind::Context, old: line.old_no, new: line.new_no, text, spans });
+                    new_cursor = new_cursor.saturating_add(1);
+                    old_cursor = old_cursor.saturating_add(1);
+                }
+                DiffLineKind::Added => {
+                    let spans = line
+                        .new_no
+                        .and_then(|no| no.checked_sub(1))
+                        .map(|i| spans_of(&full_new, i as usize))
+                        .unwrap_or_default();
+                    rows.push(DiffRow::Line { file: index, kind: DiffLineKind::Added, old: None, new: line.new_no, text, spans });
+                    new_cursor = new_cursor.saturating_add(1);
+                }
+                DiffLineKind::Removed => {
+                    let spans = line
+                        .old_no
+                        .and_then(|no| no.checked_sub(1))
+                        .map(|i| spans_of(&full_old, i as usize))
+                        .unwrap_or_default();
+                    rows.push(DiffRow::Line { file: index, kind: DiffLineKind::Removed, old: line.old_no, new: None, text, spans });
+                    old_cursor = old_cursor.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    while new_cursor < new_lines.len() {
+        push_context(rows, widest, new_cursor, old_cursor);
+        new_cursor += 1;
+        old_cursor += 1;
+    }
+    true
+}
+
+/// Find the index of `relative` in `files` (exact match, else first file inside folder `relative`).
+fn find_file_index(files: &[FileDiff], relative: &Path) -> Option<usize> {
+    files
+        .iter()
+        .position(|file| file.path == relative)
+        .or_else(|| {
+            files.iter().position(|file| {
+                relative.as_os_str().is_empty() || file.path.starts_with(relative)
+            })
+        })
+}
+
+/// Build rows for either all files chained together (`single_file == false`) or just the
+/// single selected file with inline diff (`single_file == true`).
+fn build_rows(
+    files: &[FileDiff],
+    root: Option<&Path>,
+    single_file: bool,
+    active_file: Option<&Path>,
+) -> (Vec<DiffRow>, u16) {
     let mut rows = Vec::new();
     let mut highlighter = Highlighter::new();
     let mut widest = 0u32;
+
+    if single_file {
+        if let Some(index) = active_file.and_then(|p| find_file_index(files, p)).or_else(|| (!files.is_empty()).then_some(0)) {
+            let file = &files[index];
+            rows.push(DiffRow::File(index));
+            if let Some(text) = note_for(file) {
+                rows.push(DiffRow::Note { file: index, text });
+            } else if !append_inline_file_rows(index, file, root, &mut highlighter, &mut rows, &mut widest) {
+                append_hunk_rows(index, file, root, &mut highlighter, &mut rows, &mut widest);
+            }
+        }
+        return (rows, (widest.to_string().len() as u16).max(3));
+    }
+
     for (index, file) in files.iter().enumerate() {
         rows.push(DiffRow::File(index));
         if rows.len() > MAX_ROWS {
@@ -306,62 +529,16 @@ fn build(files: Vec<FileDiff>, root: Option<&Path>) -> Loaded {
             rows.push(DiffRow::Gap);
             continue;
         }
-        let language = bakedit_syntax::language_for_path(&file.path, None).filter(|language| language.has_grammar());
-        let total: usize = file.hunks.iter().map(|hunk| hunk.lines.len()).sum();
-        let colour = language.filter(|_| total <= MAX_HIGHLIGHT_LINES);
-        let full = colour.and_then(|language| full_file_highlights(&mut highlighter, language, file, root));
-        for hunk in &file.hunks {
-            let header = format!("@@ -{},{} +{},{} @@ {}", hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines, hunk.header.trim());
-            rows.push(DiffRow::Hunk { file: index, header: header.trim_end().to_string() });
-            let text_of = |line: &bakedit_git::DiffLine| line.text.trim_end_matches(['\r', '\n']).to_string();
-            // Fall back to colouring each hunk as a snippet when full-file context is unavailable.
-            let side = |keep: DiffLineKind| -> String {
-                let lines: Vec<String> = hunk.lines.iter().filter(|l| l.kind == DiffLineKind::Context || l.kind == keep).map(text_of).collect();
-                lines.join("\n")
-            };
-            let hunk_new = if full.is_none() {
-                colour.and_then(|language| highlight_lines(&mut highlighter, language, &side(DiffLineKind::Added)))
-            } else {
-                None
-            };
-            let hunk_old = if full.as_ref().and_then(|(_, old)| old.as_ref()).is_none() {
-                colour.and_then(|language| highlight_lines(&mut highlighter, language, &side(DiffLineKind::Removed)))
-            } else {
-                None
-            };
-            let (mut new_index, mut old_index) = (0, 0);
-            for line in &hunk.lines {
-                widest = widest.max(line.old_no.unwrap_or(0)).max(line.new_no.unwrap_or(0));
-                let spans = match line.kind {
-                    DiffLineKind::Context => {
-                        new_index += 1;
-                        old_index += 1;
-                        match (&full, line.new_no) {
-                            (Some((full_new, _)), Some(no)) if no > 0 => full_new.spans_for_line((no - 1) as usize).to_vec(),
-                            _ => spans_of(&hunk_new, new_index - 1),
-                        }
-                    }
-                    DiffLineKind::Added => {
-                        new_index += 1;
-                        match (&full, line.new_no) {
-                            (Some((full_new, _)), Some(no)) if no > 0 => full_new.spans_for_line((no - 1) as usize).to_vec(),
-                            _ => spans_of(&hunk_new, new_index - 1),
-                        }
-                    }
-                    DiffLineKind::Removed => {
-                        old_index += 1;
-                        match (&full, line.old_no) {
-                            (Some((_, Some(full_old))), Some(no)) if no > 0 => full_old.spans_for_line((no - 1) as usize).to_vec(),
-                            _ => spans_of(&hunk_old, old_index - 1),
-                        }
-                    }
-                };
-                rows.push(DiffRow::Line { file: index, kind: line.kind, old: line.old_no, new: line.new_no, text: text_of(line), spans });
-            }
-        }
+        append_hunk_rows(index, file, root, &mut highlighter, &mut rows, &mut widest);
         rows.push(DiffRow::Gap);
     }
-    Loaded { files, rows, number_width: (widest.to_string().len() as u16).max(3) }
+    (rows, (widest.to_string().len() as u16).max(3))
+}
+
+/// The rows of every file, coloured. Runs on a worker thread.
+fn build(files: Vec<FileDiff>, root: Option<&Path>, single_file: bool, active_file: Option<&Path>) -> Loaded {
+    let (rows, number_width) = build_rows(&files, root, single_file, active_file);
+    Loaded { files, rows, number_width }
 }
 
 impl ProjectDiff {
@@ -390,9 +567,52 @@ impl ProjectDiff {
             styles_theme: String::new(),
             top: None,
             find: None,
+            single_file: cx.settings.git_panel.single_file_diff,
+            active_file: None,
         };
         diff.reload(cx);
         diff
+    }
+
+    /// Rebuild `self.rows` from the already-loaded `self.files` for the current mode and
+    /// `active_file`, keeping find matches in sync.
+    fn rebuild_rows(&mut self) {
+        let (rows, number_width) = build_rows(
+            &self.files,
+            self.top.as_deref(),
+            self.single_file,
+            self.active_file.as_deref(),
+        );
+        self.rows = rows;
+        self.number_width = number_width;
+        self.left = 0;
+        self.recompute_find_matches(false);
+    }
+
+    /// Jump to the first changed line and snap the viewport onto it (with context above)
+    /// in single-file inline diff mode, falling back to row 0 when the file has no changes.
+    fn focus_first_change(&mut self) {
+        if let Some(first) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, DiffRow::Line { kind: DiffLineKind::Added | DiffLineKind::Removed, .. }))
+        {
+            self.cursor = first;
+            let lead = if self.height > 0 { (self.height / 4).clamp(3, 10) } else { 4 };
+            self.scroll = first.saturating_sub(lead);
+        } else {
+            self.cursor = 0;
+            self.scroll = 0;
+        }
+    }
+
+    /// Select `index` in `self.files` for single-file mode, rebuild rows, and jump to its
+    /// first change.
+    fn select_single_file(&mut self, index: usize) {
+        let Some(file) = self.files.get(index) else { return };
+        self.active_file = Some(file.path.clone());
+        self.rebuild_rows();
+        self.focus_first_change();
     }
 
     /// Start reading the diff again if git or the files changed since it was read.
@@ -413,13 +633,17 @@ impl ProjectDiff {
         self.stale = false;
         let base = cx.project.diff_base().clone();
         self.diff_base = base.clone();
+        let single_file = self.single_file;
+        let active_file = self.active_file.clone().or_else(|| self.wanted.clone());
         self.task = Some(cx.project.spawn(move || {
             let result = match &base {
                 crate::project::DiffBase::Uncommitted => repo.diff_files(DiffTarget::HeadToWorktree),
                 crate::project::DiffBase::Branch(ref_name) => repo.diff_against_ref(ref_name),
                 crate::project::DiffBase::Commit { sha, .. } => repo.diff_commit(sha),
             };
-            result.map(|files| build(files, Some(repo.root()))).map_err(|error| error.to_string())
+            result
+                .map(|files| build(files, Some(repo.root()), single_file, active_file.as_deref()))
+                .map_err(|error| error.to_string())
         }));
     }
 
@@ -652,7 +876,13 @@ impl ProjectDiff {
             }
         }
         if let Some(path) = self.wanted.take() {
-            if let Some(row) = self.file_row(&path) {
+            if self.single_file {
+                if let Some(index) = find_file_index(&self.files, &path) {
+                    self.select_single_file(index);
+                    self.wanted_fallback = false;
+                    return;
+                }
+            } else if let Some(row) = self.file_row(&path) {
                 self.cursor = row;
                 self.scroll = row;
                 self.wanted_fallback = false;
@@ -668,17 +898,40 @@ impl ProjectDiff {
         if let Some((index, path)) = self.after_discard.take() {
             if self.files.iter().all(|file| file.path != path) {
                 let next = index.min(self.files.len().saturating_sub(1));
-                self.cursor = self.rows.iter().position(|row| matches!(row, DiffRow::File(f) if *f == next)).unwrap_or(0);
-                self.scroll = self.cursor;
+                if self.single_file {
+                    if self.files.is_empty() {
+                        self.active_file = None;
+                        self.rebuild_rows();
+                        self.cursor = 0;
+                        self.scroll = 0;
+                    } else {
+                        self.select_single_file(next);
+                    }
+                } else {
+                    self.cursor = self.rows.iter().position(|row| matches!(row, DiffRow::File(f) if *f == next)).unwrap_or(0);
+                    self.scroll = self.cursor;
+                }
                 return;
             }
             // Read before the discard finished: wait for the next read.
             self.after_discard = Some((index, path));
         }
+        if self.single_file {
+            // Keep `active_file` synchronized with whichever file `build_rows` rendered.
+            self.active_file = self
+                .rows
+                .first()
+                .and_then(DiffRow::file)
+                .and_then(|i| self.files.get(i))
+                .map(|f| f.path.clone());
+        }
         match anchor.and_then(|anchor| self.row_for(&anchor).map(|row| (row, anchor.offset))) {
             Some((row, offset)) => {
                 self.cursor = row;
                 self.scroll = row.saturating_sub(offset);
+            }
+            None if self.single_file => {
+                self.focus_first_change();
             }
             None => {
                 self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
@@ -709,18 +962,70 @@ impl ProjectDiff {
         self.cursor = (self.cursor as isize + delta).clamp(0, last.max(0)) as usize;
     }
 
-    /// Move to the next (or previous) row that `is_stop` picks.
-    fn jump(&mut self, forward: bool, is_stop: impl Fn(&DiffRow) -> bool) {
+    /// Move to the next (or previous) row index that `is_stop` picks.
+    fn jump_index(&mut self, forward: bool, is_stop: impl Fn(usize, &DiffRow) -> bool) {
         let found = if forward {
-            self.rows.iter().enumerate().skip(self.cursor + 1).find(|(_, row)| is_stop(row)).map(|(index, _)| index)
+            self.rows
+                .iter()
+                .enumerate()
+                .skip(self.cursor + 1)
+                .find(|(index, row)| is_stop(*index, row))
+                .map(|(index, _)| index)
         } else {
-            self.rows.iter().enumerate().take(self.cursor).rev().find(|(_, row)| is_stop(row)).map(|(index, _)| index)
+            self.rows
+                .iter()
+                .enumerate()
+                .take(self.cursor)
+                .rev()
+                .find(|(index, row)| is_stop(*index, row))
+                .map(|(index, _)| index)
         };
         if let Some(index) = found {
             self.cursor = index;
             // A file header goes to the top, so the file can be read.
             if matches!(self.rows[index], DiffRow::File(_)) {
                 self.scroll = index;
+            }
+        }
+    }
+
+    /// Move to the next (or previous) row that `is_stop` picks.
+    fn jump(&mut self, forward: bool, is_stop: impl Fn(&DiffRow) -> bool) {
+        self.jump_index(forward, |_, row| is_stop(row));
+    }
+
+    /// Jump to the next/previous hunk header, or (in single-file inline mode where hunk
+    /// headers are omitted) the first line of each contiguous added/removed block.
+    fn jump_hunk(&mut self, forward: bool) {
+        let single_file = self.single_file;
+        let is_changed = |row: &DiffRow| matches!(row, DiffRow::Line { kind: DiffLineKind::Added | DiffLineKind::Removed, .. });
+        let found = if forward {
+            self.rows
+                .iter()
+                .enumerate()
+                .skip(self.cursor + 1)
+                .find(|(index, row)| {
+                    matches!(row, DiffRow::Hunk { .. })
+                        || (single_file && is_changed(row) && (*index == 0 || !is_changed(&self.rows[*index - 1])))
+                })
+                .map(|(index, _)| index)
+        } else {
+            self.rows
+                .iter()
+                .enumerate()
+                .take(self.cursor)
+                .rev()
+                .find(|(index, row)| {
+                    matches!(row, DiffRow::Hunk { .. })
+                        || (single_file && is_changed(row) && (*index == 0 || !is_changed(&self.rows[*index - 1])))
+                })
+                .map(|(index, _)| index)
+        };
+        if let Some(index) = found {
+            self.cursor = index;
+            if self.single_file {
+                let lead = if self.height > 0 { (self.height / 4).clamp(3, 10) } else { 4 };
+                self.scroll = index.saturating_sub(lead);
             }
         }
     }
@@ -1069,6 +1374,8 @@ impl View for ProjectDiff {
                 .enumerate()
                 .filter_map(|(i, row)| match row {
                     DiffRow::File(f) => Some((i, status_color(self.files[*f].status, theme))),
+                    DiffRow::Line { kind: DiffLineKind::Added, .. } if self.single_file => Some((i, theme.created)),
+                    DiffRow::Line { kind: DiffLineKind::Removed, .. } if self.single_file => Some((i, theme.deleted)),
                     _ => None,
                 })
                 .collect();
@@ -1147,39 +1454,77 @@ impl View for ProjectDiff {
                 self.left = 0;
             }
             "project_diff::Bottom" => self.cursor = self.rows.len().saturating_sub(1),
-            "project_diff::NextHunk" => self.jump(true, |row| matches!(row, DiffRow::Hunk { .. })),
-            "project_diff::PreviousHunk" => self.jump(false, |row| matches!(row, DiffRow::Hunk { .. })),
+            "project_diff::NextHunk" => self.jump_hunk(true),
+            "project_diff::PreviousHunk" => self.jump_hunk(false),
             "project_diff::NextFile" => {
                 self.left = 0;
-                self.jump(true, |row| matches!(row, DiffRow::File(_)));
+                if self.single_file {
+                    if let Some(cur) = self.file_index_under_cursor() {
+                        if cur + 1 < self.files.len() {
+                            self.select_single_file(cur + 1);
+                        }
+                    }
+                } else {
+                    self.jump(true, |row| matches!(row, DiffRow::File(_)));
+                }
             }
             "project_diff::PreviousFile" => {
                 self.left = 0;
-                self.jump(false, |row| matches!(row, DiffRow::File(_)));
+                if self.single_file {
+                    if let Some(cur) = self.file_index_under_cursor() {
+                        if cur > 0 {
+                            self.select_single_file(cur - 1);
+                        }
+                    }
+                } else {
+                    self.jump(false, |row| matches!(row, DiffRow::File(_)));
+                }
             }
             "project_diff::ShowFile" => {
                 let Some(path) = action.arg_str("path").map(PathBuf::from) else { return false };
                 let Some(relative) = cx.project.git_path(&path) else { return false };
                 self.left = 0;
                 self.wanted_fallback = false;
-                match self.file_row(&relative) {
-                    Some(row) => {
-                        self.cursor = row;
-                        self.scroll = row;
+                if self.single_file {
+                    match find_file_index(&self.files, &relative) {
+                        Some(index) => self.select_single_file(index),
+                        None => {
+                            self.active_file = Some(relative.clone());
+                            self.wanted = Some(relative);
+                            if self.task.is_none()
+                                && self.generation == Some(cx.project.git_generation())
+                                && self.diff_base == crate::project::DiffBase::Uncommitted
+                            {
+                                self.wanted_fallback = true;
+                                let base = cx
+                                    .project
+                                    .repo()
+                                    .and_then(bakedit_git::Repo::default_base_ref)
+                                    .unwrap_or_else(|| "main".to_string());
+                                cx.push(Effect::SetDiffBase(Some(base)));
+                            }
+                        }
                     }
-                    None => {
-                        self.wanted = Some(relative);
-                        if self.task.is_none()
-                            && self.generation == Some(cx.project.git_generation())
-                            && self.diff_base == crate::project::DiffBase::Uncommitted
-                        {
-                            self.wanted_fallback = true;
-                            let base = cx
-                                .project
-                                .repo()
-                                .and_then(bakedit_git::Repo::default_base_ref)
-                                .unwrap_or_else(|| "main".to_string());
-                            cx.push(Effect::SetDiffBase(Some(base)));
+                } else {
+                    match self.file_row(&relative) {
+                        Some(row) => {
+                            self.cursor = row;
+                            self.scroll = row;
+                        }
+                        None => {
+                            self.wanted = Some(relative);
+                            if self.task.is_none()
+                                && self.generation == Some(cx.project.git_generation())
+                                && self.diff_base == crate::project::DiffBase::Uncommitted
+                            {
+                                self.wanted_fallback = true;
+                                let base = cx
+                                    .project
+                                    .repo()
+                                    .and_then(bakedit_git::Repo::default_base_ref)
+                                    .unwrap_or_else(|| "main".to_string());
+                                cx.push(Effect::SetDiffBase(Some(base)));
+                            }
                         }
                     }
                 }
@@ -1293,6 +1638,28 @@ impl View for ProjectDiff {
 
     fn tick(&mut self, cx: &mut Cx<'_>) -> bool {
         let mut dirty = false;
+        if cx.settings.git_panel.single_file_diff != self.single_file {
+            // Preserve the file currently under the cursor when switching modes live.
+            let current_path = self.file_under_cursor().map(|f| f.path.clone());
+            self.single_file = cx.settings.git_panel.single_file_diff;
+            if self.single_file {
+                if let Some(path) = current_path {
+                    self.active_file = Some(path);
+                }
+            }
+            let anchor = self.anchor();
+            self.rebuild_rows();
+            if let Some((row, offset)) = anchor.and_then(|a| self.row_for(&a).map(|r| (r, a.offset))) {
+                self.cursor = row;
+                self.scroll = row.saturating_sub(offset);
+            } else if self.single_file {
+                self.focus_first_change();
+            } else {
+                self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+                self.scroll = self.scroll.min(self.cursor);
+            }
+            dirty = true;
+        }
         let (result, finished) = match &mut self.task {
             Some(task) => (task.poll(), task.is_finished()),
             None => (None, false),
@@ -1360,10 +1727,26 @@ impl Item for ProjectDiff {
             Icons::Nerd => Some(("\u{f1d3}".to_string(), cx.theme.modified)),
             Icons::Ascii => None,
         };
-        let title = match &self.diff_base {
+        let base_title = match &self.diff_base {
             crate::project::DiffBase::Uncommitted => "Project Diff".to_string(),
             crate::project::DiffBase::Branch(base) => format!("Diff vs {base}"),
             crate::project::DiffBase::Commit { label, .. } => format!("Commit {label}"),
+        };
+        let title = if self.single_file {
+            match self
+                .file_under_cursor()
+                .and_then(|f| f.path.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+            {
+                Some(name) => match &self.diff_base {
+                    crate::project::DiffBase::Uncommitted => format!("{name} (Diff)"),
+                    crate::project::DiffBase::Branch(base) => format!("{name} (vs {base})"),
+                    crate::project::DiffBase::Commit { label, .. } => format!("{name} ({label})"),
+                },
+                None => base_title,
+            }
+        } else {
+            base_title
         };
         Tab { title, icon, ..Default::default() }
     }
@@ -1737,5 +2120,83 @@ steps:
         assert_eq!(cap_on("if ["), Some("keyword"));
         assert_eq!(cap_on("echo \"new step\""), Some("function"));
         assert_eq!(cap_on("echo \"old step\""), Some("function"));
+    }
+
+    #[test]
+    fn single_file_inline_diff_shows_only_selected_file_with_full_inline_context() {
+        let dir = repo();
+        // Commit a 16-line file so two distant edits create two separate hunks with
+        // unchanged lines in the middle that hunk-only mode would elide.
+        let original: String = (1..=16).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(dir.path().join("long.txt"), &original).unwrap();
+        let git_repo = bakedit_git::Repo::discover(dir.path()).unwrap();
+        git_repo.stage(&[Path::new("long.txt")]).unwrap();
+        git_repo.commit("add long.txt", bakedit_git::CommitOptions::default()).unwrap();
+
+        let modified: String = (1..=16)
+            .map(|n| match n {
+                2 => "LINE TWO\n".to_string(),
+                15 => "LINE FIFTEEN\n".to_string(),
+                _ => format!("line {n}\n"),
+            })
+            .collect();
+        std::fs::write(dir.path().join("long.txt"), &modified).unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\nTWO\n").unwrap();
+
+        let mut project = Project::open(dir.path(), crate::background::Waker::detached());
+        project.settle(Duration::from_secs(20));
+        let mut harness = Harness::with_project(project);
+        harness.settings.git_panel.single_file_diff = true;
+        let mut diff = ProjectDiff::new(&mut harness.cx());
+        until(&mut harness, &mut diff, "initial single-file diff", |d| d.task.is_none() && d.generation.is_some());
+
+        // Only one file header is rendered (no chaining of `a.txt` and `long.txt`),
+        // and the initial load snapped the camera directly onto the first changed line.
+        let file_headers = diff.rows.iter().filter(|r| matches!(r, DiffRow::File(_))).count();
+        assert_eq!(file_headers, 1, "only one file should be shown in single-file mode");
+        assert!(matches!(diff.rows[diff.cursor], DiffRow::Line { kind: DiffLineKind::Added | DiffLineKind::Removed, .. }));
+
+        // Show `long.txt` and verify full-file inline rendering (middle unchanged lines
+        // present, no `@@` hunk separators, both old and new changed lines inline).
+        let show_long = Action::with_args("project_diff::ShowFile", json!({ "path": dir.path().join("long.txt").to_string_lossy() }));
+        assert!(diff.handle_action(&show_long, &mut harness.cx()));
+        assert_eq!(diff.rows.iter().filter(|r| matches!(r, DiffRow::File(_))).count(), 1);
+        assert_eq!(diff.rows.iter().filter(|r| matches!(r, DiffRow::Hunk { .. })).count(), 0);
+        let texts: Vec<&str> = diff
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                DiffRow::Line { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"line 8"), "middle unchanged context should appear inline: {texts:?}");
+        assert!(texts.contains(&"line 2") && texts.contains(&"LINE TWO"), "{texts:?}");
+        assert!(texts.contains(&"line 15") && texts.contains(&"LINE FIFTEEN"), "{texts:?}");
+        assert!(!texts.contains(&"TWO"), "other files must not be chained in: {texts:?}");
+
+        // Tab title names the active file.
+        assert_eq!(diff.tab(&harness.render_cx(false)).title, "long.txt (Diff)");
+
+        // `ShowFile` jumped directly to the first changed line (`line 2` removed).
+        assert!(matches!(diff.rows[diff.cursor], DiffRow::Line { kind: DiffLineKind::Removed, ref text, .. } if text == "line 2"));
+
+        // `NextHunk` jumps straight to the second changed block (`line 15` removed) and
+        // `PreviousHunk` jumps back to the first (`line 2` removed).
+        assert!(act(&mut harness, &mut diff, "project_diff::NextHunk"));
+        assert!(matches!(diff.rows[diff.cursor], DiffRow::Line { kind: DiffLineKind::Removed, ref text, .. } if text == "line 15"));
+        assert!(act(&mut harness, &mut diff, "project_diff::PreviousHunk"));
+        assert!(matches!(diff.rows[diff.cursor], DiffRow::Line { kind: DiffLineKind::Removed, ref text, .. } if text == "line 2"));
+
+        // `PreviousFile` steps to `a.txt` without chaining.
+        assert!(act(&mut harness, &mut diff, "project_diff::PreviousFile"));
+        assert_eq!(diff.tab(&harness.render_cx(false)).title, "a.txt (Diff)");
+        assert_eq!(diff.rows.iter().filter(|r| matches!(r, DiffRow::File(_))).count(), 1);
+
+        // Toggling the setting back to `false` restores the chained multi-file diff on tick.
+        harness.settings.git_panel.single_file_diff = false;
+        assert!(diff.tick(&mut harness.cx()));
+        assert_eq!(diff.rows.iter().filter(|r| matches!(r, DiffRow::File(_))).count(), 2);
+        assert_eq!(diff.tab(&harness.render_cx(false)).title, "Project Diff");
     }
 }

@@ -106,9 +106,12 @@ pub struct TerminalSettings {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct PanelSettings {
+pub struct GitPanelSettings {
     pub dock: DockPosition,
     pub default_width: u16,
+    /// When true, browsing git diffs shows only the currently selected file with its diff
+    /// hunks woven inline into the full file instead of chaining all changed files together.
+    pub single_file_diff: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -180,7 +183,7 @@ pub struct Settings {
     pub preview_tabs: bool,
     pub close_panel_on_toggle: bool,
     pub terminal: TerminalSettings,
-    pub git_panel: PanelSettings,
+    pub git_panel: GitPanelSettings,
     pub project_panel: ProjectPanelSettings,
 
     // bakedit's own
@@ -278,7 +281,11 @@ impl Default for Settings {
                 copy_on_select: false,
                 env: Vec::new(),
             },
-            git_panel: PanelSettings { dock: DockPosition::Left, default_width: px_to_cells(360.0) },
+            git_panel: GitPanelSettings {
+                dock: DockPosition::Left,
+                default_width: px_to_cells(360.0),
+                single_file_diff: false,
+            },
             project_panel: ProjectPanelSettings {
                 dock: DockPosition::Right,
                 default_width: px_to_cells(240.0),
@@ -737,6 +744,7 @@ impl Settings {
             if let Some(px) = panel.number::<u32>("default_width", 40, 20_000) {
                 self.git_panel.default_width = px_to_cells(px as f32);
             }
+            panel.bool("single_file_diff", &mut self.git_panel.single_file_diff);
         }
         if let Some(mut panel) = r.child("project_panel") {
             if let Some(position) = panel.choice("dock", dock_hint, dock) {
@@ -1146,5 +1154,11 @@ mod tests {
         assert_eq!(loaded.settings.tab_size, 2);
         assert_eq!(loaded.settings.project_panel.dock, DockPosition::Left);
         assert!(!loaded.settings.project_panel.git_diff_on_select);
+        assert!(!loaded.settings.git_panel.single_file_diff);
+
+        save_nested_value(&path, "git_panel", "single_file_diff", Value::Bool(true)).unwrap();
+        let loaded = load_from(&path, &dir.path().join("missing.json"));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(loaded.settings.git_panel.single_file_diff);
     }
 }

@@ -73,6 +73,7 @@ const PALETTE: &[(&str, Option<&str>, Option<&str>)] = &[
     ("git_panel::ToggleFocus", None, None),
     ("git_panel::PreviousCommit", None, Some("git panel: previous commit")),
     ("git_panel::NextCommit", None, Some("git panel: next commit")),
+    ("git_panel::ToggleSingleFileDiff", None, Some("git panel: toggle single-file inline diff")),
     ("project_panel::Toggle", None, None),
     ("project_panel::ToggleFocus", None, None),
     ("project_panel::SwapPosition", None, Some("project panel: swap position (far right ↔ next to git/terminal)")),
