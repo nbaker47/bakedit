@@ -634,7 +634,10 @@ impl GitPanel {
                 cx.push(Effect::SetDiffBase(None));
             }
             let path = self.changes.get(self.selected).and_then(|c| cx.project.abs_path(&c.path));
-            cx.push(Effect::ShowProjectDiff { path, focus: false });
+            cx.push(Effect::ShowProjectDiff { path: path.clone(), focus: false });
+            if let Some(path) = path {
+                Self::reveal_in_tree(path, cx);
+            }
             cx.status("Uncommitted changes");
         } else if let Some(commit) = self.viewing_commit().cloned() {
             self.commit_changes.clear();
@@ -649,6 +652,12 @@ impl GitPanel {
             cx.status(format!("{} · {} ({}) — {}", commit.short, commit.author, commit.relative_time, commit.subject));
         }
         true
+    }
+
+    /// Reveal `path` in the project file tree while keeping focus in the git panel.
+    fn reveal_in_tree(path: PathBuf, cx: &mut Cx<'_>) {
+        cx.push(Effect::RevealInProjectPanel(path));
+        cx.push(Effect::Focus(Focus::Panel(PanelId::Git)));
     }
 
     fn apply_branch_changes(&mut self, changes: Vec<Change>) {
@@ -2257,6 +2266,15 @@ impl View for GitPanel {
                     self.commit_counts = counts;
                     self.commit_changes = changes;
                     self.commit_selected = self.commit_selected.min(self.commit_changes.len().saturating_sub(1));
+                    if let Some(change) = self
+                        .commit_changes
+                        .get(self.commit_selected)
+                        .filter(|c| c.status != DisplayStatus::Deleted)
+                    {
+                        if let Some(path) = cx.project.abs_path(&change.path) {
+                            Self::reveal_in_tree(path, cx);
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
